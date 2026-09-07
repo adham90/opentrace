@@ -80,6 +80,10 @@ func dispatch(args []string) (error, int) {
 		return withFailure(runMCP())
 	case "seed":
 		return withFailure(runSeed())
+	case "walk":
+		return withFailure(runWalk())
+	case "brief":
+		return withFailure(runBrief())
 	case "backup":
 		return withFailure(runBackup())
 	case "restore":
@@ -122,6 +126,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  serve     Start the server (same as no command)")
 	fmt.Fprintln(w, "  mcp       Start the MCP stdio server")
 	fmt.Fprintln(w, "  seed      Initialize sample data")
+	fmt.Fprintln(w, "  walk      Record a repo's source files as code entities")
+	fmt.Fprintln(w, "  brief     Print an incident brief as markdown")
 	fmt.Fprintln(w, "  backup    Create a database backup")
 	fmt.Fprintln(w, "  restore   Restore database from a backup")
 	fmt.Fprintln(w)
@@ -130,6 +136,18 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  logs      Stream live log tail")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  version   Print version information")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Walk options:")
+	fmt.Fprintln(w, "  opentrace walk [--repo <dir>] [--commit <rev>] [--service <name>]")
+	fmt.Fprintln(w, "    --repo     Repository to walk (default: .)")
+	fmt.Fprintln(w, "    --commit   Commit/ref to walk (default: HEAD)")
+	fmt.Fprintln(w, "    --service  Service name for files outside a service boundary")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Brief options:")
+	fmt.Fprintln(w, "  opentrace brief --incident <fingerprint> [--env <name>] [--since 24h]")
+	fmt.Fprintln(w, "    --incident Error group fingerprint to brief on")
+	fmt.Fprintln(w, "    --env      Environment (default: found automatically)")
+	fmt.Fprintln(w, "    --since    How far back the system-state section looks (default: 24h)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Backup options:")
 	fmt.Fprintln(w, "  opentrace backup [-o <path>] [-f]")
@@ -981,6 +999,13 @@ type unixIngestServer struct {
 	wg       sync.WaitGroup
 	sem      chan struct{}
 
+	// mu guards closed, and orders it against wg.Add. A WaitGroup.Add that
+	// starts while the counter is zero must happen before Wait; a connection
+	// already sitting in the socket backlog can otherwise be accepted after
+	// CloseListener and Add while WaitInFlight is already waiting.
+	mu     sync.Mutex
+	closed bool
+
 	closeOnce sync.Once
 }
 
@@ -991,6 +1016,12 @@ func (s *unixIngestServer) CloseListener() {
 		return
 	}
 	s.closeOnce.Do(func() {
+		// Refuse before the listener goes away, so that once this returns no
+		// further connection can join the wait group.
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+
 		s.listener.Close()
 		os.Remove(s.path)
 	})
@@ -1079,7 +1110,19 @@ func startUnixSocketListener(socketPath string, handler *ingest.Handler) (*unixI
 				conn.Close()
 				continue
 			}
+			// Shutdown started between Accept and here: refuse rather than
+			// join the drain, which is already under way.
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				<-s.sem
+				writeUnixStatus(conn, http.StatusServiceUnavailable)
+				conn.Close()
+				continue
+			}
 			s.wg.Add(1)
+			s.mu.Unlock()
+
 			go func() {
 				defer func() {
 					<-s.sem

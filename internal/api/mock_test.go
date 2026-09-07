@@ -770,6 +770,15 @@ func (m *mockCodeEntityStore) IncrementInvestigation(_ context.Context, _ store.
 	return nil
 }
 func (m *mockCodeEntityStore) BatchRecomputeRisk(_ context.Context) error { return nil }
+func (m *mockCodeEntityStore) UpsertMany(_ context.Context, params []store.UpsertCodeEntityParams) (int64, error) {
+	return int64(len(params)), nil
+}
+func (m *mockCodeEntityStore) ListUnobserved(_ context.Context, _ string, _ int) ([]store.CodeEntity, error) {
+	return nil, nil
+}
+func (m *mockCodeEntityStore) Coverage(_ context.Context, _ string) (store.CodeCoverage, error) {
+	return store.CodeCoverage{}, nil
+}
 func (m *mockCodeEntityStore) Prune(_ context.Context, _ time.Duration) (int64, error) {
 	return 0, nil
 }

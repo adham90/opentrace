@@ -42,6 +42,15 @@ func (m *CodeEntityStore) IncrementInvestigation(_ context.Context, _ store.Code
 	return nil
 }
 func (m *CodeEntityStore) BatchRecomputeRisk(_ context.Context) error { return nil }
+func (m *CodeEntityStore) UpsertMany(_ context.Context, params []store.UpsertCodeEntityParams) (int64, error) {
+	return int64(len(params)), nil
+}
+func (m *CodeEntityStore) ListUnobserved(_ context.Context, _ string, _ int) ([]store.CodeEntity, error) {
+	return nil, nil
+}
+func (m *CodeEntityStore) Coverage(_ context.Context, _ string) (store.CodeCoverage, error) {
+	return store.CodeCoverage{}, nil
+}
 func (m *CodeEntityStore) Prune(_ context.Context, _ time.Duration) (int64, error) {
 	return 0, nil
 }

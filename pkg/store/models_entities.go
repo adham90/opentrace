@@ -25,6 +25,10 @@ type CodeEntity struct {
 	RiskScore           float64        `bun:"risk_score" json:"risk_score"`
 	ErrorCount          int            `bun:"error_count" json:"error_count"`
 	InvestigationCount  int            `bun:"investigation_count" json:"investigation_count"`
+	// Observed is true once a trace or an error has actually touched this
+	// entity. Entities recorded by the repo walker start false: false plus a
+	// recent walk is the "in code, never run" set.
+	Observed            bool           `bun:"observed" json:"observed"`
 	AvgDurationMs       *float64       `bun:"avg_duration_ms" json:"avg_duration_ms,omitempty"`
 	LastErrorAt         *time.Time     `bun:"last_error_at" json:"last_error_at,omitempty"`
 	LastInvestigationAt *time.Time     `bun:"last_investigation_at" json:"last_investigation_at,omitempty"`
@@ -38,4 +42,12 @@ type UpsertCodeEntityParams struct {
 	EntityType CodeEntityType
 	EntityName string
 	Service    string
+}
+
+// CodeCoverage summarises one walk: how much of the code in the repo has ever
+// been seen running.
+type CodeCoverage struct {
+	Total      int `json:"total"`
+	Observed   int `json:"observed"`
+	Unobserved int `json:"unobserved"`
 }
