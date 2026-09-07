@@ -999,6 +999,13 @@ type unixIngestServer struct {
 	wg       sync.WaitGroup
 	sem      chan struct{}
 
+	// mu guards closed, and orders it against wg.Add. A WaitGroup.Add that
+	// starts while the counter is zero must happen before Wait; a connection
+	// already sitting in the socket backlog can otherwise be accepted after
+	// CloseListener and Add while WaitInFlight is already waiting.
+	mu     sync.Mutex
+	closed bool
+
 	closeOnce sync.Once
 }
 
@@ -1009,6 +1016,12 @@ func (s *unixIngestServer) CloseListener() {
 		return
 	}
 	s.closeOnce.Do(func() {
+		// Refuse before the listener goes away, so that once this returns no
+		// further connection can join the wait group.
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+
 		s.listener.Close()
 		os.Remove(s.path)
 	})
@@ -1097,7 +1110,19 @@ func startUnixSocketListener(socketPath string, handler *ingest.Handler) (*unixI
 				conn.Close()
 				continue
 			}
+			// Shutdown started between Accept and here: refuse rather than
+			// join the drain, which is already under way.
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				<-s.sem
+				writeUnixStatus(conn, http.StatusServiceUnavailable)
+				conn.Close()
+				continue
+			}
 			s.wg.Add(1)
+			s.mu.Unlock()
+
 			go func() {
 				defer func() {
 					<-s.sem
