@@ -199,3 +199,67 @@ func TestCodeEntityPrune(t *testing.T) {
 		t.Errorf("expected 1 pruned, got %d", n)
 	}
 }
+
+// TestObservedFlagSeparatesCodeFromTraffic is the differentiator: the walker
+// records what exists, errors record what ran, and the difference is the
+// "in code, never run" set.
+func TestObservedFlagSeparatesCodeFromTraffic(t *testing.T) {
+	db := setupTestDB(t)
+	s := NewCodeEntityStore(db)
+	ctx := context.Background()
+
+	walked := []store.UpsertCodeEntityParams{
+		{EntityType: store.CodeEntityFile, EntityName: "app/charge.rb", Service: "payments"},
+		{EntityType: store.CodeEntityFile, EntityName: "app/refund.rb", Service: "payments"},
+		{EntityType: store.CodeEntityFile, EntityName: "app/legacy.rb", Service: "payments"},
+	}
+	if _, err := s.UpsertMany(ctx, walked); err != nil {
+		t.Fatalf("UpsertMany: %v", err)
+	}
+
+	cov, err := s.Coverage(ctx, "payments")
+	if err != nil {
+		t.Fatalf("Coverage: %v", err)
+	}
+	if cov.Total != 3 || cov.Observed != 0 || cov.Unobserved != 3 {
+		t.Fatalf("after walk, coverage = %+v, want 3/0/3", cov)
+	}
+
+	// An error flips one file to observed; an investigation flips another.
+	if err := s.IncrementError(ctx, store.CodeEntityFile, "app/charge.rb", "payments"); err != nil {
+		t.Fatalf("IncrementError: %v", err)
+	}
+	if err := s.IncrementInvestigation(ctx, store.CodeEntityFile, "app/refund.rb", "payments"); err != nil {
+		t.Fatalf("IncrementInvestigation: %v", err)
+	}
+
+	// Re-walking must not un-observe what has since run.
+	if _, err := s.UpsertMany(ctx, walked); err != nil {
+		t.Fatalf("second UpsertMany: %v", err)
+	}
+
+	cov, err = s.Coverage(ctx, "payments")
+	if err != nil {
+		t.Fatalf("Coverage after traffic: %v", err)
+	}
+	if cov.Total != 3 || cov.Observed != 2 || cov.Unobserved != 1 {
+		t.Fatalf("coverage = %+v, want 3/2/1", cov)
+	}
+
+	never, err := s.ListUnobserved(ctx, "payments", 10)
+	if err != nil {
+		t.Fatalf("ListUnobserved: %v", err)
+	}
+	if len(never) != 1 || never[0].EntityName != "app/legacy.rb" {
+		t.Fatalf("unobserved = %+v, want only app/legacy.rb", never)
+	}
+
+	// An error in a file the walk never saw still lands observed.
+	if err := s.IncrementError(ctx, store.CodeEntityFile, "app/hotfix.rb", "payments"); err != nil {
+		t.Fatalf("IncrementError on unwalked file: %v", err)
+	}
+	cov, _ = s.Coverage(ctx, "payments")
+	if cov.Observed != 3 || cov.Unobserved != 1 {
+		t.Fatalf("coverage after unwalked error = %+v, want 4 total / 3 observed / 1 unobserved", cov)
+	}
+}

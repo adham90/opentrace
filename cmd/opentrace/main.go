@@ -80,6 +80,10 @@ func dispatch(args []string) (error, int) {
 		return withFailure(runMCP())
 	case "seed":
 		return withFailure(runSeed())
+	case "walk":
+		return withFailure(runWalk())
+	case "brief":
+		return withFailure(runBrief())
 	case "backup":
 		return withFailure(runBackup())
 	case "restore":
@@ -122,6 +126,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  serve     Start the server (same as no command)")
 	fmt.Fprintln(w, "  mcp       Start the MCP stdio server")
 	fmt.Fprintln(w, "  seed      Initialize sample data")
+	fmt.Fprintln(w, "  walk      Record a repo's source files as code entities")
+	fmt.Fprintln(w, "  brief     Print an incident brief as markdown")
 	fmt.Fprintln(w, "  backup    Create a database backup")
 	fmt.Fprintln(w, "  restore   Restore database from a backup")
 	fmt.Fprintln(w)
@@ -130,6 +136,18 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  logs      Stream live log tail")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  version   Print version information")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Walk options:")
+	fmt.Fprintln(w, "  opentrace walk [--repo <dir>] [--commit <rev>] [--service <name>]")
+	fmt.Fprintln(w, "    --repo     Repository to walk (default: .)")
+	fmt.Fprintln(w, "    --commit   Commit/ref to walk (default: HEAD)")
+	fmt.Fprintln(w, "    --service  Service name for files outside a service boundary")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Brief options:")
+	fmt.Fprintln(w, "  opentrace brief --incident <fingerprint> [--env <name>] [--since 24h]")
+	fmt.Fprintln(w, "    --incident Error group fingerprint to brief on")
+	fmt.Fprintln(w, "    --env      Environment (default: found automatically)")
+	fmt.Fprintln(w, "    --since    How far back the system-state section looks (default: 24h)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Backup options:")
 	fmt.Fprintln(w, "  opentrace backup [-o <path>] [-f]")

@@ -57,6 +57,15 @@ func (m *mockCodeEntityStore) BatchGetRisk(context.Context, store.CodeEntityType
 	return nil, nil
 }
 func (m *mockCodeEntityStore) BatchRecomputeRisk(context.Context) error { return nil }
+func (m *mockCodeEntityStore) UpsertMany(_ context.Context, p []store.UpsertCodeEntityParams) (int64, error) {
+	return int64(len(p)), nil
+}
+func (m *mockCodeEntityStore) ListUnobserved(context.Context, string, int) ([]store.CodeEntity, error) {
+	return nil, nil
+}
+func (m *mockCodeEntityStore) Coverage(context.Context, string) (store.CodeCoverage, error) {
+	return store.CodeCoverage{}, nil
+}
 func (m *mockCodeEntityStore) Prune(context.Context, time.Duration) (int64, error) {
 	return 0, nil
 }

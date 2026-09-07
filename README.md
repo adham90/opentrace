@@ -250,6 +250,9 @@ Watch and health-check alerts can be delivered to **Slack** or **Telegram** — 
 ### Assess Code Risk
 Every file and endpoint gets a risk score based on error frequency, investigation history, and change velocity. Before modifying a file, the agent checks its production behavior.
 
+### Know What Ran and What Never Did
+`opentrace walk --repo <path>` records every source file in the repo at a commit as a code entity, unobserved. Traces and errors flip that flag as the code actually executes. The difference is the code that exists and has never run in production — the part an AI wrote, shipped, and nobody has exercised. `opentrace brief --incident <fingerprint>` prints that set alongside the incident's blast radius, the system state around it, and any database contention, as markdown you can paste into an agent.
+
 ### Track Deploys
 The SDK sends the git commit hash with every log. OpenTrace records a deploy the first time it sees a new commit for a service and environment, so `since: "last_deploy"` works as a time window on every tool that takes one — no wall-clock guessing.
 
