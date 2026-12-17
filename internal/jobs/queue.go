@@ -42,11 +42,45 @@ type Job struct {
 // Queue provides SQLite-backed job queue operations.
 type Queue struct {
 	db *sql.DB
+
+	// ready wakes the worker when a job may have become claimable: on enqueue,
+	// on a retry being rescheduled and on a reap. One buffered slot is enough:
+	// the worker drains every due job per wake.
+	ready chan struct{}
 }
 
 // NewQueue creates a new Queue backed by the given database.
 func NewQueue(db *sql.DB) *Queue {
-	return &Queue{db: db}
+	return &Queue{db: db, ready: make(chan struct{}, 1)}
+}
+
+// notify wakes the worker without blocking.
+func (q *Queue) notify() {
+	select {
+	case q.ready <- struct{}{}:
+	default:
+	}
+}
+
+// NextRunAt returns when the earliest pending job in queue becomes claimable,
+// or ok=false when none is pending.
+func (q *Queue) NextRunAt(ctx context.Context, queue string) (next time.Time, ok bool, err error) {
+	var raw sql.NullString
+	err = q.db.QueryRowContext(ctx,
+		`SELECT MIN(run_at) FROM jobs WHERE queue = ? AND status = 'pending'`,
+		queue,
+	).Scan(&raw)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("next run_at: %w", err)
+	}
+	if !raw.Valid {
+		return time.Time{}, false, nil
+	}
+	next, err = time.Parse(time.RFC3339, raw.String)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("parse run_at: %w", err)
+	}
+	return next, true, nil
 }
 
 // Enqueue adds a job to the default queue with run_at set to now.
@@ -77,6 +111,7 @@ func (q *Queue) EnqueueAt(ctx context.Context, jobType string, payload any, runA
 	if err != nil {
 		return nil, fmt.Errorf("last insert id: %w", err)
 	}
+	q.notify()
 
 	return q.getByID(ctx, id)
 }
@@ -165,6 +200,9 @@ func (q *Queue) Fail(ctx context.Context, id int64, jobErr error) error {
 			`UPDATE jobs SET status = 'pending', attempts = ?, last_error = ?, run_at = ? WHERE id = ?`,
 			newAttempts, errMsg, runAt, id,
 		)
+		if err == nil {
+			q.notify()
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("fail job %d: %w", id, err)
@@ -182,6 +220,7 @@ func (q *Queue) Retry(ctx context.Context, id int64) error {
 	if err != nil {
 		return fmt.Errorf("retry job %d: %w", id, err)
 	}
+	q.notify()
 	return nil
 }
 
@@ -276,6 +315,9 @@ func (q *Queue) ReapOrphaned(ctx context.Context, olderThan time.Duration) (int6
 		return 0, fmt.Errorf("reap orphaned jobs (pending): %w", err)
 	}
 	pendN, _ := pendRes.RowsAffected()
+	if pendN > 0 {
+		q.notify()
+	}
 
 	return deadN + pendN, nil
 }

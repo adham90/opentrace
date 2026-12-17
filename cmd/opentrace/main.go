@@ -353,8 +353,9 @@ func ensureAPIKey(ctx context.Context, deps *server.Deps) error {
 //  3. MCP tool catalog — build once for the /tools introspection page.
 //  4. Health checks    — scheduler created early so the HTTP server can read
 //     reliability data.
-//  5. Job queue        — persistent, restart-safe background processing
-//     (worker + scheduler with recurring cleanup/aggregation).
+//  5. Background work  — housekeeping (cleanup, retention, aggregation) on
+//     in-process timers, plus the persistent job queue for work that must
+//     survive a restart (post-deploy check-ins, the catch-up brief).
 //  6. HTTP server      — api.NewServerWithDeps wires routes + modules,
 //     then http.Server starts in a goroutine.
 //  7. Signal handler   — blocks on SIGINT/SIGTERM, then shuts down all
@@ -504,6 +505,12 @@ func run() error {
 	// Start health check scheduler (created above for injection into web server)
 	hcSched.Start(ctx)
 
+	housekeeping := jobs.NewPeriodic()
+	for _, task := range housekeepingTasks(deps) {
+		housekeeping.Add(task)
+	}
+	housekeeping.Start(ctx)
+
 	jobWorker, jobScheduler := startJobQueue(ctx, deps, jobQueue, autoWatcher, chatSenders)
 
 	fatal := make(chan error, 1)
@@ -538,7 +545,7 @@ func run() error {
 		// off the ingest path, and an alert that fired but was never delivered
 		// is the worst outcome for an alerting system. Workers stop after the
 		// HTTP and unix drains, so the final batch's evaluation still lands.
-		Workers: []backgroundStopper{watchSched, watchStream, hcSched, jobWorker, jobScheduler},
+		Workers: []backgroundStopper{watchSched, watchStream, hcSched, housekeeping, jobWorker, jobScheduler},
 	})
 
 	// Non-nil only when the listener failed, so the process still exits
@@ -546,29 +553,20 @@ func run() error {
 	return listenErr
 }
 
-// startJobQueue registers the background job handlers and recurring schedules,
-// reclaims jobs orphaned by a previous crash, and starts the worker and
-// scheduler. Returns both so shutdown can stop them.
+// startJobQueue registers the persistent job handlers and schedules, reclaims
+// jobs orphaned by a previous crash, and starts the worker and scheduler.
+// Returns both so shutdown can stop them.
+//
+// Only work that must survive a restart lives here: post-deploy check-ins are
+// scheduled hours ahead, and the catch-up brief reads its own last completion
+// from the jobs table so a restart does not resend it.
 func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue, autoWatcher *watcher.AutoWatcher, senders []messageSender) (*jobs.Worker, *jobs.Scheduler) {
 	jobWorker := jobs.NewWorker(jobQueue)
 	jobScheduler := jobs.NewScheduler(jobQueue)
-	registerBackgroundJobs(jobWorker, deps)
 
-	// Job-queue retention: prune old completed/dead jobs and VACUUM to reclaim
-	// disk. Queue.Prune previously had no caller (jobs table grew unbounded) and
-	// the VACUUM path was dead code. VACUUM locks the DB, so this runs on a slow
-	// recurring schedule via the worker — never per-request.
-	jobWorker.Register("retention:jobs", func(ctx context.Context, _ json.RawMessage) error {
-		_, err := jobs.RunJobRetention(ctx, deps.DB, jobRetentionWindow)
-		return err
-	})
-
-	// Register recurring schedules
-	jobScheduler.Add(jobs.Schedule{Name: "session-cleanup", JobType: "cleanup:sessions", Interval: 15 * time.Minute})
-	jobScheduler.Add(jobs.Schedule{Name: "stale-servers", JobType: "cleanup:stale_servers", Interval: 60 * time.Second})
-	jobScheduler.Add(jobs.Schedule{Name: "data-retention", JobType: "retention:prune", Interval: 1 * time.Hour})
-	jobScheduler.Add(jobs.Schedule{Name: "jobs-retention", JobType: "retention:jobs", Interval: 6 * time.Hour})
-	jobScheduler.Add(jobs.Schedule{Name: "aggregation", JobType: "aggregate:all", Interval: 5 * time.Minute})
+	for _, jobType := range retiredJobTypes {
+		jobWorker.Register(jobType, func(context.Context, json.RawMessage) error { return nil })
+	}
 
 	// Post-deploy check-ins. Always registered: the enqueue side is what
 	// decides whether any exist, and an unregistered type would strand them.
@@ -579,15 +577,6 @@ func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue,
 	if interval := catchupPushInterval(); interval > 0 {
 		jobWorker.Register(catchupPushJob, catchupPushHandler(deps, senders, interval))
 		jobScheduler.Add(jobs.Schedule{Name: "catchup-push", JobType: catchupPushJob, Interval: interval})
-	}
-
-	// Dead man's switch. Only registered when configured, so an unset URL costs
-	// nothing rather than enqueueing a job that always fails.
-	if url := os.Getenv(heartbeatURLEnv); url != "" {
-		jobWorker.Register("heartbeat:ping", func(ctx context.Context, _ json.RawMessage) error {
-			return jobs.PingHeartbeat(ctx, url)
-		})
-		jobScheduler.Add(jobs.Schedule{Name: "heartbeat", JobType: "heartbeat:ping", Interval: jobs.HeartbeatInterval})
 	}
 
 	// Reclaim jobs left 'running' by a previous crash before the worker starts.

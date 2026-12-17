@@ -19,17 +19,53 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// registerBackgroundJobs registers all background job handlers with the worker.
-func registerBackgroundJobs(w *jobs.Worker, deps *server.Deps) {
-	w.Register("cleanup:sessions", handleSessionCleanup(deps.SessionStore))
-	w.Register("cleanup:stale_servers", handleStaleServerCleanup(deps.ServerStore))
-	w.Register("retention:prune", retentionPruneHandler(deps))
-	w.Register("aggregate:all", aggregationHandler(deps))
+// Housekeeping cadences. Each task also runs once at startup.
+const (
+	sessionCleanupInterval = 15 * time.Minute
+	staleServerInterval    = 60 * time.Second
+	dataRetentionInterval  = time.Hour
+	jobRetentionInterval   = 6 * time.Hour
+	aggregationInterval    = 5 * time.Minute
+)
+
+// retiredJobTypes are housekeeping job types older builds enqueued. They now
+// run on in-process timers; a row a previous build left pending completes as a
+// no-op instead of failing as an unknown type.
+var retiredJobTypes = []string{
+	"cleanup:sessions", "cleanup:stale_servers", "retention:prune",
+	"retention:jobs", "aggregate:all", "heartbeat:ping",
 }
 
-// handleSessionCleanup returns a job handler that deletes expired browser sessions.
-func handleSessionCleanup(sessionStore store.SessionStore) jobs.HandlerFunc {
-	return func(ctx context.Context, _ json.RawMessage) error {
+// housekeepingTasks returns the purely internal periodic upkeep. None of it
+// needs to survive a restart — each task simply runs again at startup — so it
+// runs on in-process timers instead of through the persistent job queue.
+func housekeepingTasks(deps *server.Deps) []jobs.PeriodicTask {
+	tasks := []jobs.PeriodicTask{
+		{Name: "session-cleanup", Interval: sessionCleanupInterval, Run: handleSessionCleanup(deps.SessionStore)},
+		{Name: "stale-servers", Interval: staleServerInterval, Run: handleStaleServerCleanup(deps.ServerStore)},
+		{Name: "data-retention", Interval: dataRetentionInterval, Run: retentionPruneHandler(deps)},
+		{Name: "aggregation", Interval: aggregationInterval, Run: aggregationHandler(deps)},
+		// Job-queue retention: prune old completed/dead jobs and VACUUM to
+		// reclaim disk. VACUUM locks the DB, so this stays on a slow cadence —
+		// never per-request.
+		{Name: "jobs-retention", Interval: jobRetentionInterval, Run: func(ctx context.Context) error {
+			_, err := jobs.RunJobRetention(ctx, deps.DB, jobRetentionWindow)
+			return err
+		}},
+	}
+	// Dead man's switch. Only added when configured, so an unset URL costs
+	// nothing.
+	if url := os.Getenv(heartbeatURLEnv); url != "" {
+		tasks = append(tasks, jobs.PeriodicTask{Name: "heartbeat", Interval: jobs.HeartbeatInterval, Run: func(ctx context.Context) error {
+			return jobs.PingHeartbeat(ctx, url)
+		}})
+	}
+	return tasks
+}
+
+// handleSessionCleanup returns a task that deletes expired browser sessions.
+func handleSessionCleanup(sessionStore store.SessionStore) func(context.Context) error {
+	return func(ctx context.Context) error {
 		n, err := sessionStore.DeleteExpired(ctx)
 		if err != nil {
 			return fmt.Errorf("session cleanup: %w", err)
@@ -41,10 +77,10 @@ func handleSessionCleanup(sessionStore store.SessionStore) jobs.HandlerFunc {
 	}
 }
 
-// handleStaleServerCleanup returns a job handler that marks servers offline
-// when they haven't sent a heartbeat within the threshold.
-func handleStaleServerCleanup(serverStore store.ServerStore) jobs.HandlerFunc {
-	return func(ctx context.Context, _ json.RawMessage) error {
+// handleStaleServerCleanup returns a task that marks servers offline when they
+// haven't sent a heartbeat within the threshold.
+func handleStaleServerCleanup(serverStore store.ServerStore) func(context.Context) error {
+	return func(ctx context.Context) error {
 		n, err := serverStore.MarkStaleOffline(ctx, 2*time.Minute)
 		if err != nil {
 			return fmt.Errorf("stale server cleanup: %w", err)
@@ -56,9 +92,9 @@ func handleStaleServerCleanup(serverStore store.ServerStore) jobs.HandlerFunc {
 	}
 }
 
-// retentionPruneHandler returns a job handler that prunes all stores according
-// to the configured retention settings.
-func retentionPruneHandler(deps *server.Deps) jobs.HandlerFunc {
+// retentionPruneHandler returns a task that prunes all stores according to the
+// configured retention settings.
+func retentionPruneHandler(deps *server.Deps) func(context.Context) error {
 	// Env var override for metric retention (checked once at startup).
 	envMetricRetentionDays := 0
 	if v := os.Getenv("OPENTRACE_METRIC_RETENTION_DAYS"); v != "" {
@@ -68,7 +104,7 @@ func retentionPruneHandler(deps *server.Deps) jobs.HandlerFunc {
 		}
 	}
 
-	return func(ctx context.Context, _ json.RawMessage) error {
+	return func(ctx context.Context) error {
 		settings, err := deps.SettingsStore.GetRetention(ctx)
 		if err != nil {
 			return fmt.Errorf("reading retention settings: %w", err)
@@ -131,10 +167,10 @@ func pruneStore(ctx context.Context, name string, s prunable, retention time.Dur
 	}
 }
 
-// aggregationHandler returns a job handler that runs all aggregation tasks
+// aggregationHandler returns a task that runs all aggregation work
 // concurrently via errgroup.
-func aggregationHandler(deps *server.Deps) jobs.HandlerFunc {
-	return func(ctx context.Context, _ json.RawMessage) error {
+func aggregationHandler(deps *server.Deps) func(context.Context) error {
+	return func(ctx context.Context) error {
 		g, gctx := errgroup.WithContext(ctx)
 		if deps.ErrorImpactStore != nil {
 			g.Go(func() error {

@@ -24,6 +24,15 @@ const (
 	// periodic reap treats it as orphaned. It must comfortably exceed the
 	// longest expected handler runtime.
 	defaultVisibilityTimeout = 30 * time.Minute
+
+	// defaultPollInterval is the longest the worker sleeps between queue checks.
+	// Enqueues wake it at once and a future-dated job sets its own wake-up, so
+	// this is only a safety net (e.g. for rows written by another process).
+	defaultPollInterval = 30 * time.Second
+
+	// minPollWait keeps a due-but-unclaimable job (a failing claim, a clock
+	// edge) from turning the wait loop into a spin.
+	minPollWait = time.Second
 )
 
 // HandlerFunc processes a job's payload. Return nil on success, an error to trigger retry/failure.
@@ -39,7 +48,8 @@ func WithQueueName(name string) WorkerOption {
 	}
 }
 
-// WithPollInterval sets how often the worker checks for new jobs (default 1s).
+// WithPollInterval sets the longest the worker sleeps between queue checks when
+// nothing wakes it (default 30s).
 func WithPollInterval(d time.Duration) WorkerOption {
 	return func(w *Worker) {
 		w.pollInterval = d
@@ -80,7 +90,7 @@ func NewWorker(queue *Queue, opts ...WorkerOption) *Worker {
 		queue:             queue,
 		handlers:          make(map[string]HandlerFunc),
 		queueName:         "default",
-		pollInterval:      time.Second,
+		pollInterval:      defaultPollInterval,
 		reapInterval:      defaultReapInterval,
 		visibilityTimeout: defaultVisibilityTimeout,
 	}
@@ -142,30 +152,53 @@ func (w *Worker) Stop() {
 	w.wg.Wait()
 }
 
+// poll drains the queue at start, then sleeps until an enqueue wakes it, the
+// earliest future-dated job comes due, or pollInterval passes.
 func (w *Worker) poll(ctx context.Context) {
 	defer w.wg.Done()
 
-	ticker := time.NewTicker(w.pollInterval)
-	defer ticker.Stop()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			w.processNext(ctx)
+		case <-w.queue.ready:
+		case <-timer.C:
 		}
+		for ctx.Err() == nil && w.processNext(ctx) {
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		timer.Reset(w.nextWait(ctx))
 	}
 }
 
-func (w *Worker) processNext(ctx context.Context) {
+// nextWait is how long to sleep before the next queue check: until the
+// earliest pending job's run_at, capped at pollInterval.
+func (w *Worker) nextWait(ctx context.Context) time.Duration {
+	next, ok, err := w.queue.NextRunAt(ctx, w.queueName)
+	if err != nil {
+		slog.Error("reading next job time", "queue", w.queueName, "error", err)
+		return w.pollInterval
+	}
+	if !ok {
+		return w.pollInterval
+	}
+	return min(max(time.Until(next), minPollWait), w.pollInterval)
+}
+
+// processNext claims and runs one job, reporting whether one was claimed.
+func (w *Worker) processNext(ctx context.Context) bool {
 	job, err := w.queue.ClaimNext(ctx, w.queueName)
 	if err != nil {
 		slog.Error("claiming job", "queue", w.queueName, "error", err)
-		return
+		return false
 	}
 	if job == nil {
-		return
+		return false
 	}
 
 	// Bookkeeping writes must survive shutdown: the poll ctx is cancelled before
@@ -181,7 +214,7 @@ func (w *Worker) processNext(ctx context.Context) {
 		if failErr := w.queue.Fail(bookkeepingCtx, job.ID, fmt.Errorf("unknown job type: %s", job.JobType)); failErr != nil {
 			slog.Error("failing unknown job", "job_id", job.ID, "error", failErr)
 		}
-		return
+		return true
 	}
 
 	slog.Info("processing job", "job_id", job.ID, "job_type", job.JobType)
@@ -192,7 +225,7 @@ func (w *Worker) processNext(ctx context.Context) {
 		if failErr := w.queue.Fail(bookkeepingCtx, job.ID, handlerErr); failErr != nil {
 			slog.Error("recording job failure", "job_id", job.ID, "error", failErr)
 		}
-		return
+		return true
 	}
 
 	if completeErr := w.queue.Complete(bookkeepingCtx, job.ID); completeErr != nil {
@@ -200,4 +233,5 @@ func (w *Worker) processNext(ctx context.Context) {
 		// Jobs are at-least-once: the handler may run again.
 		slog.Error("completing job", "job_id", job.ID, "error", completeErr)
 	}
+	return true
 }
