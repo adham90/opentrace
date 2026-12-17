@@ -34,36 +34,11 @@ func DictEncode(values []string) *DictEncoded {
 // Callers whose index width is narrower than uint16 (bitpacked columns) pass a
 // smaller limit.
 func DictEncodeLimit(values []string, limit int) *DictEncoded {
-	if limit < 1 || limit > MaxDictEntries {
-		limit = MaxDictEntries
+	b := NewDictBuilder(limit, len(values))
+	for _, v := range values {
+		b.Add(v)
 	}
-
-	dict := make(map[string]uint16)
-	order := make([]string, 0, 16)
-
-	// Reserve index 0 for empty string
-	dict[""] = 0
-	order = append(order, "")
-
-	indices := make([]uint16, len(values))
-	for i, v := range values {
-		idx, ok := dict[v]
-		if !ok {
-			if len(order) >= limit {
-				// Dictionary full: fold the value onto index 0 without growing
-				// the dictionary, so indices stay unique and the entry count
-				// stays representable.
-				indices[i] = 0
-				continue
-			}
-			idx = uint16(len(order))
-			dict[v] = idx
-			order = append(order, v)
-		}
-		indices[i] = idx
-	}
-
-	return &DictEncoded{Dict: order, Indices: indices}
+	return b.Encoded()
 }
 
 // DictMarshal serializes a DictEncoded to bytes + zstd.

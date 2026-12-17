@@ -12,18 +12,11 @@ import (
 // SparseStrings encodes a slice of strings where empty string = null.
 // Format: [4 bytes non_null_count] [bitmap bytes] [zstd(length-prefixed non-null strings)]
 func SparseStrings(values []string) []byte {
-	bitmap, nonNullCount := buildBitmap(values, func(v string) bool { return v != "" })
-
-	// Pack non-null values
-	var buf []byte
+	var b SparseBuilder
 	for _, v := range values {
-		if v != "" {
-			buf = AppendLenString(buf, v)
-		}
+		b.AddString(v)
 	}
-	compressed := Compress(buf)
-
-	return marshalSparse(nonNullCount, bitmap, compressed)
+	return b.Encode()
 }
 
 // UnsparseStrings decodes sparse string column using the given length framing
@@ -60,17 +53,15 @@ func UnsparseStrings(data []byte, count int, f LenFormat) ([]string, error) {
 // SparseInt64 encodes a slice of *int64 where nil = null.
 // Uses varint encoding for non-null values.
 func SparseInt64(values []*int64) []byte {
-	bitmap, nonNullCount := buildBitmapPtr(values)
-
-	var buf []byte
+	var b SparseBuilder
 	for _, v := range values {
 		if v != nil {
-			buf = PutVarint(buf, *v)
+			b.AddInt64(*v, true)
+		} else {
+			b.AddInt64(0, false)
 		}
 	}
-	compressed := Compress(buf)
-
-	return marshalSparse(nonNullCount, bitmap, compressed)
+	return b.Encode()
 }
 
 // UnsparseInt64 decodes sparse int64 column.
@@ -110,22 +101,11 @@ func UnsparseInt64(data []byte, count int) ([]*int64, error) {
 // SparseBool encodes a slice of *bool where nil = null.
 // Non-null values stored as a second bitmap.
 func SparseBool(values []*bool) []byte {
-	nullBitmap, nonNullCount := buildBitmapPtrBool(values)
-
-	// Build value bitmap for non-null entries
-	valueBitmapSize := (nonNullCount + 7) / 8
-	valueBitmap := make([]byte, valueBitmapSize)
-	idx := 0
+	var b SparseBoolBuilder
 	for _, v := range values {
-		if v != nil {
-			if *v {
-				valueBitmap[idx/8] |= 1 << (idx % 8)
-			}
-			idx++
-		}
+		b.Add(v)
 	}
-
-	return marshalSparse(nonNullCount, nullBitmap, valueBitmap)
+	return b.Encode()
 }
 
 // UnsparseBool decodes sparse bool column.
@@ -150,20 +130,13 @@ func UnsparseBool(data []byte, count int) ([]*bool, error) {
 // SparseBytes encodes a slice of []byte where nil = null.
 // Used for body column (already compressed blobs).
 func SparseBytes(values [][]byte) []byte {
-	bitmap, nonNullCount := buildBitmapBytes(values)
-
-	var buf []byte
+	var b SparseBuilder
 	for _, v := range values {
-		if v != nil {
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(v)))
-			buf = append(buf, v...)
-		}
+		b.AddBytes(v)
 	}
-	// Don't double-compress: body blobs are already zstd compressed
-	// But the length-prefix overhead benefits from compression
-	compressed := Compress(buf)
-
-	return marshalSparse(nonNullCount, bitmap, compressed)
+	// Body blobs may already be zstd compressed, but the length-prefix
+	// overhead still benefits from compression.
+	return b.Encode()
 }
 
 // UnsparseBytes decodes sparse byte slice column.
@@ -203,54 +176,6 @@ func UnsparseBytes(data []byte, count int) ([][]byte, error) {
 }
 
 // --- Bitmap helpers ---
-
-func buildBitmap[T any](values []T, isPresent func(T) bool) (bitmap []byte, nonNullCount int) {
-	bitmapSize := (len(values) + 7) / 8
-	bitmap = make([]byte, bitmapSize)
-	for i, v := range values {
-		if isPresent(v) {
-			bitmap[i/8] |= 1 << (i % 8)
-			nonNullCount++
-		}
-	}
-	return
-}
-
-func buildBitmapPtr(values []*int64) (bitmap []byte, nonNullCount int) {
-	bitmapSize := (len(values) + 7) / 8
-	bitmap = make([]byte, bitmapSize)
-	for i, v := range values {
-		if v != nil {
-			bitmap[i/8] |= 1 << (i % 8)
-			nonNullCount++
-		}
-	}
-	return
-}
-
-func buildBitmapPtrBool(values []*bool) (bitmap []byte, nonNullCount int) {
-	bitmapSize := (len(values) + 7) / 8
-	bitmap = make([]byte, bitmapSize)
-	for i, v := range values {
-		if v != nil {
-			bitmap[i/8] |= 1 << (i % 8)
-			nonNullCount++
-		}
-	}
-	return
-}
-
-func buildBitmapBytes(values [][]byte) (bitmap []byte, nonNullCount int) {
-	bitmapSize := (len(values) + 7) / 8
-	bitmap = make([]byte, bitmapSize)
-	for i, v := range values {
-		if v != nil {
-			bitmap[i/8] |= 1 << (i % 8)
-			nonNullCount++
-		}
-	}
-	return
-}
 
 func getBit(bitmap []byte, i int) bool {
 	if i/8 >= len(bitmap) {
