@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
@@ -22,7 +22,10 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 
 	segments, srcs := s.segments, []walSource(nil)
 	if s.reader != nil {
-		segments, srcs = s.readerView()
+		var err error
+		if segments, srcs, err = s.readerView(); err != nil {
+			return nil, err
+		}
 	}
 	seg := segments.FindSegmentByID(id)
 	if seg == nil {
@@ -46,9 +49,9 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 		return nil, fmt.Errorf("%w: entry ID %d", ErrEntryNotFound, id)
 	}
 	chunkPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.col", chunkNum))
-	r, err := chunk.OpenReader(chunkPath)
+	r, err := s.openChunk(chunkPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			// Retention can delete the segment between the lookup and the open.
 			return nil, fmt.Errorf("%w: entry ID %d", ErrEntryNotFound, id)
 		}

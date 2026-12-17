@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -286,6 +287,54 @@ func TestHandleConnectCreateAdmin_PasswordTooShort(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Errorf("expected status %d, got %d", http.StatusBadRequest, w.Code)
+	}
+}
+
+// TestHandleConnectCreateAdmin_EnvironmentScope proves a new admin always gets
+// an explicit scope: "*" is refused, and an empty request gets the default.
+func TestHandleConnectCreateAdmin_EnvironmentScope(t *testing.T) {
+	cases := []struct {
+		name     string
+		envs     []string
+		wantCode int
+		wantEnvs []string
+	}{
+		{"default", nil, http.StatusCreated, []string{"production"}},
+		{"explicit", []string{" staging ", "production", "staging"}, http.StatusCreated, []string{"staging", "production"}},
+		{"wildcard_rejected", []string{"*"}, http.StatusBadRequest, nil},
+		{"wildcard_mixed_rejected", []string{"staging", "*"}, http.StatusBadRequest, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			userStore := newMockUserStore()
+			h := &handler{
+				userStore:    userStore,
+				auditStore:   newMockAuditStore(),
+				cfg:          &config.Config{},
+				loginTracker: newLoginTracker(),
+			}
+			body := connectRequest{Email: "admin@example.com", Password: "VerySecurePassword123", Environments: tc.envs}
+			bodyBytes, _ := json.Marshal(body)
+			w := httptest.NewRecorder()
+			h.handleConnectCreateAdmin(w, httptest.NewRequest("POST", "/api/auth/connect", bytes.NewReader(bodyBytes)), body)
+
+			if w.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d (%s)", w.Code, tc.wantCode, w.Body.String())
+			}
+			if tc.wantCode != http.StatusCreated {
+				if n, _ := userStore.Count(context.Background()); n != 0 {
+					t.Errorf("rejected request created %d users", n)
+				}
+				return
+			}
+			var resp connectResponse
+			if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !slices.Equal(resp.AssignedEnvironments, tc.wantEnvs) {
+				t.Errorf("assigned = %v, want %v", resp.AssignedEnvironments, tc.wantEnvs)
+			}
+		})
 	}
 }
 

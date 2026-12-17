@@ -228,7 +228,7 @@ func TestLogsStats_NoLogs(t *testing.T) {
 		ErrorGroupStore: mocks.NewErrorGroupStore(),
 	}
 
-	args := map[string]any{"action": "stats", "time_range": "1h", "group_by": "level"}
+	args := map[string]any{"action": "stats", "since": "1h", "group_by": "level"}
 	result, err := LogsStats(context.Background(), args, deps)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -257,7 +257,7 @@ func TestLogsSummary_NoLogs(t *testing.T) {
 		ErrorGroupStore: mocks.NewErrorGroupStore(),
 	}
 
-	args := map[string]any{"action": "summary", "time_range": "1h"}
+	args := map[string]any{"action": "summary", "since": "1h"}
 	result, err := LogsSummary(context.Background(), args, deps)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

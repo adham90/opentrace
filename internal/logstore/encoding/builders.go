@@ -57,6 +57,12 @@ func (b *SparseBuilder) AddBytes(v []byte) {
 	}
 }
 
+// Reset empties the builder for reuse, keeping its buffers.
+func (b *SparseBuilder) Reset() {
+	b.bitmap, b.buf = b.bitmap[:0], b.buf[:0]
+	b.n, b.nonNull = 0, 0
+}
+
 // NullCount is how many null values were added.
 func (b *SparseBuilder) NullCount() int { return b.n - b.nonNull }
 
@@ -84,6 +90,12 @@ func (b *SparseBoolBuilder) Add(v *bool) {
 	if *v {
 		b.values[idx/8] |= 1 << (idx % 8)
 	}
+}
+
+// Reset empties the builder for reuse, keeping its buffers.
+func (b *SparseBoolBuilder) Reset() {
+	b.nulls.Reset()
+	b.values = b.values[:0]
 }
 
 // NullCount is how many null values were added.
@@ -132,6 +144,16 @@ func (b *DictBuilder) Add(v string) {
 		b.dict = append(b.dict, v)
 	}
 	b.indices = append(b.indices, idx)
+}
+
+// Reset empties the builder for reuse, keeping its buffers. It drops the
+// distinct values it retained.
+func (b *DictBuilder) Reset() {
+	clear(b.index)
+	b.index[""] = 0
+	clear(b.dict[1:])
+	b.dict = b.dict[:1]
+	b.indices = b.indices[:0]
 }
 
 // Encoded returns the dictionary and per-value indices built so far.

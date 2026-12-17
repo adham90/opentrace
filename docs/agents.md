@@ -16,9 +16,12 @@ before guessing about production behaviour, and after deploying a change.
 - Use the `opentrace_read` MCP tool for every lookup. It is read-only and needs
   no approval. Use `opentrace` (same arguments) only to change state: resolve or
   ignore an error, create a watch.
-- Call shape: `tool=<name> action=<action> params={...}`; every tool accepts
-  `since` ("1h", "24h", "7d"). `tool="discover"` lists tools,
-  `tool="describe" action="<tool>"` documents parameters.
+- Call shape: `tool=<name> action=<action>`. The common filters (`since`,
+  `service`, `environment`, `query`, `level`, `limit`, `fingerprint`,
+  `user_id`, `trace_id`) are top-level arguments; anything else goes in
+  `params={...}`. `since` takes "1h", "24h", "7d" or "last_deploy".
+  `tool="discover"` lists tools, `tool="describe" action="<tool>"` documents
+  parameters.
 - Where to start:
   - something is broken → `overview` / `diagnose`
   - what needs attention → `overview` / `triage`
@@ -29,7 +32,10 @@ before guessing about production behaviour, and after deploying a change.
   - before editing a risky file → `code` / `risk` with `files`
 - Follow the `suggested_tools` in each response; their arguments are already
   filled in.
-- Pass `detail="brief"` to keep large responses short.
+- Responses are compact by default. Pass `detail="brief"` to cut every
+  top-level list to three items (a `<list>_total` field keeps the real count),
+  and `detail="full"` only when you need every field. `quiet=true` drops
+  `suggested_tools` and `investigation_context`.
 
 If the MCP tools are unavailable, the `opentrace` CLI returns the same data as
 JSON (it reads `.opentrace.yml`, or `OPENTRACE_ENDPOINT` / `OPENTRACE_API_KEY`):

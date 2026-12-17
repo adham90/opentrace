@@ -533,126 +533,54 @@ func TestBuildGateway_Admin(t *testing.T) {
 	}
 }
 
-// testAccessControl mirrors the access-control logic from Serve() so we can
-// test it without starting a blocking stdio server.
-func testAccessControl(deps Deps) (hasAccess, isAdmin bool) {
-	hasAccess = true
-	isAdmin = true
-	if deps.UserStore != nil && deps.MCPToken != "" {
-		ctx := context.Background()
-		user, err := deps.UserStore.GetByMCPToken(ctx, deps.MCPToken)
-		if err != nil || user == nil {
-			hasAccess = false
-			return
-		}
-		isAdmin = user.Role == store.RoleAdmin
-	}
-	return
-}
+// --- stdio access control (stdioUser) ---
 
-// --- Access-control logic tests ---
-
-func TestAccessControl_NoUserStore(t *testing.T) {
-	deps := Deps{
-		Registry: connector.NewRegistry(),
-	}
-	hasAccess, isAdmin := testAccessControl(deps)
-	if !hasAccess {
-		t.Error("expected hasAccess=true when no UserStore is set")
-	}
-	if !isAdmin {
-		t.Error("expected isAdmin=true when no UserStore is set")
+func TestStdioUser_NoUserStoreFailsClosed(t *testing.T) {
+	deps := Deps{Registry: connector.NewRegistry(), MCPToken: "some-token"}
+	if u, err := stdioUser(deps); err == nil || u != nil {
+		t.Fatalf("stdioUser without a UserStore = (%v, %v), want an access error", u, err)
 	}
 }
 
-func TestAccessControl_ValidAdminToken(t *testing.T) {
+func TestStdioUser_ValidAdminToken(t *testing.T) {
 	token := "admin-token-abc123"
-	us := &mockUserStore{
-		users: map[string]*store.User{
-			token: {
-				ID:         "u1",
-				Email:      "admin@example.com",
-				Role:       store.RoleAdmin,
-				MCPEnabled: true,
-				IsActive:   true,
-			},
-		},
+	us := &mockUserStore{users: map[string]*store.User{
+		token: {ID: "u1", Email: "admin@example.com", Role: store.RoleAdmin, MCPEnabled: true, IsActive: true},
+	}}
+	u, err := stdioUser(Deps{Stores: store.Stores{UserStore: us}, MCPToken: token})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-
-	deps := Deps{
-		Registry: connector.NewRegistry(),
-		Stores:   store.Stores{UserStore: us},
-		MCPToken: token,
-	}
-	hasAccess, isAdmin := testAccessControl(deps)
-	if !hasAccess {
-		t.Error("expected hasAccess=true for valid admin token")
-	}
-	if !isAdmin {
-		t.Error("expected isAdmin=true for admin user")
+	if u.Role != store.RoleAdmin {
+		t.Errorf("role = %v, want admin", u.Role)
 	}
 }
 
-func TestAccessControl_ValidMemberToken(t *testing.T) {
+func TestStdioUser_ValidMemberToken(t *testing.T) {
 	token := "member-token-xyz789"
-	us := &mockUserStore{
-		users: map[string]*store.User{
-			token: {
-				ID:         "u2",
-				Email:      "member@example.com",
-				Role:       store.RoleMember,
-				MCPEnabled: true,
-				IsActive:   true,
-			},
-		},
+	us := &mockUserStore{users: map[string]*store.User{
+		token: {ID: "u2", Email: "member@example.com", Role: store.RoleMember, MCPEnabled: true, IsActive: true},
+	}}
+	u, err := stdioUser(Deps{Stores: store.Stores{UserStore: us}, MCPToken: token})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-
-	deps := Deps{
-		Registry: connector.NewRegistry(),
-		Stores:   store.Stores{UserStore: us},
-		MCPToken: token,
-	}
-	hasAccess, isAdmin := testAccessControl(deps)
-	if !hasAccess {
-		t.Error("expected hasAccess=true for valid member token")
-	}
-	if isAdmin {
-		t.Error("expected isAdmin=false for member user")
+	if u.Role != store.RoleMember {
+		t.Errorf("role = %v, want member", u.Role)
 	}
 }
 
-func TestAccessControl_InvalidToken(t *testing.T) {
-	us := &mockUserStore{
-		users: map[string]*store.User{}, // no users
-	}
-
-	deps := Deps{
-		Registry: connector.NewRegistry(),
-		Stores:   store.Stores{UserStore: us},
-		MCPToken: "bad-token",
-	}
-	hasAccess, _ := testAccessControl(deps)
-	if hasAccess {
-		t.Error("expected hasAccess=false for invalid token")
+func TestStdioUser_InvalidTokenFailsClosed(t *testing.T) {
+	us := &mockUserStore{users: map[string]*store.User{}}
+	if _, err := stdioUser(Deps{Stores: store.Stores{UserStore: us}, MCPToken: "bad-token"}); err == nil {
+		t.Error("expected an access error for an invalid token")
 	}
 }
 
-func TestAccessControl_EmptyToken(t *testing.T) {
-	us := &mockUserStore{
-		users: map[string]*store.User{},
-	}
-
-	deps := Deps{
-		Registry: connector.NewRegistry(),
-		Stores:   store.Stores{UserStore: us},
-		MCPToken: "",
-	}
-	hasAccess, isAdmin := testAccessControl(deps)
-	if !hasAccess {
-		t.Error("expected hasAccess=true when MCPToken is empty (backward compat)")
-	}
-	if !isAdmin {
-		t.Error("expected isAdmin=true when MCPToken is empty (backward compat)")
+func TestStdioUser_EmptyTokenFailsClosed(t *testing.T) {
+	us := &mockUserStore{users: map[string]*store.User{}}
+	if _, err := stdioUser(Deps{Stores: store.Stores{UserStore: us}}); err == nil {
+		t.Error("expected an access error when MCPToken is empty")
 	}
 }
 

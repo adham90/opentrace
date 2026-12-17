@@ -98,11 +98,9 @@ func LogsSearch(ctx context.Context, args map[string]any, deps LogsDeps) (*CallT
 	// preserves the existing wire contract.
 	params.OmitBody = fields != nil && !fields["metadata"] && len(metadataFilter) == 0
 
-	// Window. Read through the shared helper so "since" works here too — this
-	// tool only ever looked at "time_range", so since=7d was accepted, dropped,
-	// and the store then applied its own 1h default. The search reported "no log
-	// entries found" for a week-old incident while looking only at the last hour,
-	// which reads as "it never happened".
+	// Window. Read through the shared helper: if "since" were dropped, the store
+	// would apply its own 1h default and report "no log entries found" for a
+	// week-old incident, which reads as "it never happened".
 	now := time.Now().UTC()
 	start, windowGiven, err := OptionalSinceParamStrict(args)
 	if err != nil {

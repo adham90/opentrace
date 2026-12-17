@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -285,4 +286,70 @@ func TestReaderSurvivesRotationAndSeal(t *testing.T) {
 		t.Fatalf("after a second seal the reader sees %d rows, want 900", got)
 	}
 	sameAnswers(t, "reader after seals", liveAnswers(t, reader, base, nil), liveAnswers(t, owner, base, nil))
+}
+
+// setSegmentFormat rewrites a sealed segment's meta.json to claim version, as
+// an older build would have written it.
+func setSegmentFormat(t *testing.T, segDir string, version int) {
+	t.Helper()
+	metaPath := filepath.Join(segDir, "meta.json")
+	data, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(data, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["format_version"] = version
+	if data, err = json.Marshal(meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReaderRefusesOldFormatSegments: a reader refuses a segment in a storage
+// format this build does not read, as the owner does, rather than answering
+// as if its hour were empty — both at open and for a segment sealed after it
+// opened.
+func TestReaderRefusesOldFormatSegments(t *testing.T) {
+	dir := t.TempDir()
+	owner, base := liveStore(t, dir)
+	if _, err := owner.Ingest(liveBatch(base, 0, 300)); err != nil {
+		t.Fatal(err)
+	}
+	reader := readerStore(t, dir)
+	if got := countRows(t, reader, base); got != 300 {
+		t.Fatalf("reader sees %d rows, want 300", got)
+	}
+	path, hour, rows := rotateOnly(t, owner)
+	if err := owner.sealPending(hour, path, rows); err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	setSegmentFormat(t, filepath.Join(dir, SegmentDirName(hour)), 2)
+
+	var ferr *FormatError
+	_, err := reader.CountByLevel(base.Add(-time.Hour), base.Add(3*time.Hour), "", "")
+	if !errors.As(err, &ferr) || ferr.Version != 2 {
+		t.Fatalf("CountByLevel over an old-format segment: %v", err)
+	}
+	start, end := base.Add(-time.Hour), base.Add(3*time.Hour)
+	if _, err := reader.Search(SearchParams{Start: &start, End: &end, Limit: 10}); !errors.As(err, &ferr) {
+		t.Fatalf("Search over an old-format segment: %v", err)
+	}
+	if _, err := reader.GetByID(IDForPosition(hour, 0)); !errors.As(err, &ferr) {
+		t.Fatalf("GetByID over an old-format segment: %v", err)
+	}
+
+	before := snapshotDir(t, dir)
+	opts := DefaultOptions()
+	opts.Reader = true
+	if _, err := NewStore(dir, opts); !errors.As(err, &ferr) || ferr.Version != 2 {
+		t.Fatalf("NewStore(reader) over an old-format segment: %v", err)
+	}
+	if after := snapshotDir(t, dir); !reflect.DeepEqual(before, after) {
+		t.Fatalf("refusing the dir changed it:\nbefore %v\nafter  %v", before, after)
+	}
 }

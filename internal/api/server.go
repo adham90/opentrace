@@ -21,7 +21,6 @@ import (
 	"github.com/adham90/opentrace/internal/watcher"
 	"github.com/adham90/opentrace/pkg/server"
 	"github.com/adham90/opentrace/pkg/store"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 const (
@@ -64,16 +63,11 @@ type Server struct {
 	codeEntityStore     store.CodeEntityStore
 	deployStore         store.DeployStore
 	reliabilityProvider ReliabilityProvider
-	sseServer           *mcp.SSEHandler
-	sseAPILimiter       *RateLimiter
 	loginLimiter        *RateLimiter
 	apiLimiter          *RateLimiter
 	ingestLimiter       *RateLimiter
-	// Handler is the top-level http.Handler (wraps Router with SSE mux)
+	// Handler is the top-level http.Handler.
 	Handler http.Handler
-	// sseGate is the per-session initialize gate for the SSE transport.
-	// Held on the Server so Shutdown can stop its sweep goroutine.
-	sseGate *sseInitGate
 
 	// Domain modules (isolated packages mounted on the API router)
 	sharedDeps *server.Deps
@@ -235,16 +229,9 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 			// Give activity rows a stable identity without server sessions.
 			r.Use(mcpActivitySession)
 			// A POST response can stream for minutes; the global WriteTimeout
-			// would tear it down. Same reason prepareSSE exists for the legacy
-			// /mcp-sse path.
+			// would tear it down.
 			r.Handle("/*", prepareSSE(streamableServer))
 		})
-
-		// SSE transport — stored on srv, mounted via top-level mux
-		// (not on the chi router) to avoid Logger/Compress middleware
-		// wrapping http.ResponseWriter which breaks http.Flusher.
-		srv.sseServer = srv.setupMCPSSE()
-		srv.sseAPILimiter = apiLimiter
 	}
 
 	// Expose the root router and login limiter so auth/onboarding modules
@@ -304,26 +291,7 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 
 	srv.Router = router
 
-	// Build top-level handler: if SSE is configured, use an http.ServeMux
-	// that routes /mcp-sse to a clean handler (no Logger/Compress wrapping)
-	// and everything else to the chi router.
-	if srv.sseServer != nil {
-		mux := http.NewServeMux()
-		gate := newSSEInitGate()
-		srv.sseGate = gate
-		// Chain: rate-limit -> token auth -> init-order gate -> SSE setup -> SDK handler
-		sseHandler := gate.wrap(prepareSSE(srv.sseServer))
-		sseHandler = srv.MCPTokenAuth(sseHandler)
-		if srv.sseAPILimiter != nil {
-			sseHandler = srv.sseAPILimiter.Middleware(sseHandler)
-		}
-		mux.Handle("/mcp-sse/", http.StripPrefix("/mcp-sse", sseHandler))
-		mux.Handle("/mcp-sse", sseHandler) // exact match (no trailing slash)
-		mux.Handle("/", router)
-		srv.Handler = mux
-	} else {
-		srv.Handler = router
-	}
+	srv.Handler = router
 
 	return srv
 }
@@ -352,7 +320,7 @@ func (s *Server) IngestHandler() *ingest.Handler {
 	return s.ingestHandler
 }
 
-// Shutdown gracefully shuts down SSE connections and other resources.
+// Shutdown stops the rate limiters, the ingest post-processor and the audit worker.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s.loginLimiter != nil {
 		s.loginLimiter.Stop()
@@ -362,9 +330,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	if s.ingestLimiter != nil {
 		s.ingestLimiter.Stop()
-	}
-	if s.sseGate != nil {
-		s.sseGate.Stop()
 	}
 
 	if s.ingestHandler != nil {
@@ -378,9 +343,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		close(s.auditCh)
 		s.auditWg.Wait()
 	}
-
-	// The new go-sdk SSEHandler has no Shutdown method; connections close when
-	// the HTTP server shuts down.
 	return nil
 }
 

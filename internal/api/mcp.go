@@ -16,7 +16,8 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// prepareSSE gets the response ready for a long-lived SSE stream:
+// prepareSSE gets the response ready for a long-lived Streamable HTTP
+// response, which the SDK may send as an SSE stream:
 //   - Signals reverse proxies (nginx via X-Accel-Buffering, Cloudflare,
 //     any proxy honoring no-transform) not to buffer. Caddy ignores these
 //     and needs `flush_interval -1` in its reverse_proxy config.
@@ -29,7 +30,7 @@ func prepareSSE(next http.Handler) http.Handler {
 		h.Set("X-Accel-Buffering", "no")
 		h.Set("Cache-Control", "no-cache, no-transform")
 
-		// SSE is a long-lived stream — the global WriteTimeout on http.Server
+		// A streamed response can outlive the global WriteTimeout on http.Server
 		// would otherwise tear it down. Zero time = no deadline.
 		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
 			// Not fatal — if the underlying writer doesn't support deadlines,
@@ -62,7 +63,7 @@ func wrapCompressSkipMCP(compressMw func(http.Handler) http.Handler) func(http.H
 // "/mcp" matters: that is what Streamable HTTP clients POST to, and a
 // HasPrefix("/mcp/") test misses it.
 func isMCPPath(path string) bool {
-	return path == "/mcp" || strings.HasPrefix(path, "/mcp/") || strings.HasPrefix(path, "/mcp-sse")
+	return path == "/mcp" || strings.HasPrefix(path, "/mcp/")
 }
 
 // mcpTokenInfoTTL is how far ahead the synthesized TokenInfo expiry is set.
@@ -132,7 +133,7 @@ func (s *Server) MCPTokenAuth(next http.Handler) http.Handler {
 	})
 }
 
-// mcpDeps builds the shared MCP dependency set used by both HTTP transports.
+// mcpDeps builds the MCP dependency set used by the HTTP transport.
 func (s *Server) mcpDeps() mcpserver.Deps {
 	return mcpserver.Deps{
 		Ctx:      s.auditCtx,
@@ -164,7 +165,7 @@ func (s *Server) mcpDeps() mcpserver.Deps {
 // mcpServerForRole selects the admin or member MCP server based on the
 // authenticated user attached by MCPTokenAuth. It fails closed: any request
 // without an admin user gets the read-only member server. This is the
-// authorization boundary for the HTTP/SSE transports — the previous code
+// authorization boundary for the HTTP transport — the previous code
 // handed every authenticated user the admin server, letting a member call
 // write/admin tools (e.g. self-promote to admin).
 func mcpServerForRole(admin, member *mcp.Server) func(*http.Request) *mcp.Server {
@@ -188,8 +189,7 @@ const maxActivitySessionIDLen = 128
 
 // setupMCPStreamableHTTP creates the Streamable HTTP server. It builds one
 // admin server and one member (read-only) server and dispatches per request
-// according to the caller's role. This replaces the deprecated SSE transport
-// per MCP spec 2025-06-18.
+// according to the caller's role (MCP spec 2025-06-18).
 //
 // The handler is stateless: every request is served on a fresh session that
 // carries everything it needs (the bearer token picks the user and role, the
@@ -232,19 +232,6 @@ func mcpActivitySession(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-// setupMCPSSE creates the legacy SSE server for backward compatibility.
-// Deprecated: Use setupMCPStreamableHTTP instead.
-func (s *Server) setupMCPSSE() *mcp.SSEHandler {
-	deps := s.mcpDeps()
-	adminSrv := mcpserver.NewConfiguredServer(deps, true, nil)
-	memberSrv := mcpserver.NewConfiguredServer(deps, false, nil)
-
-	return mcp.NewSSEHandler(
-		mcpServerForRole(adminSrv, memberSrv),
-		nil,
-	)
 }
 
 // mcpUserFromContext returns the user set by MCPTokenAuth, for role checks.

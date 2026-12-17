@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -406,14 +407,17 @@ func TestStoreIngestWithPipeline(t *testing.T) {
 	}
 }
 
-func TestStoreSearch_EnvFilterLegacyWildcard(t *testing.T) {
+// TestStoreSearch_EnvFilterIsExact: an env filter matches only rows of that
+// env, both in the WAL and after sealing. A row without an env (ingest always
+// stamps one) must not leak into a scoped search.
+func TestStoreSearch_EnvFilterIsExact(t *testing.T) {
 	s := newTestStore(t)
 
 	now := time.Now().UTC()
 	entries := []chunk.Entry{
 		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "production", Message: "prod hit"},
 		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "staging", Message: "staging hit"},
-		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "", Message: "legacy hit"}, // pre-multi-env row
+		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "", Message: "unscoped row"},
 	}
 
 	if _, err := s.Ingest(entries); err != nil {
@@ -423,35 +427,32 @@ func TestStoreSearch_EnvFilterLegacyWildcard(t *testing.T) {
 	start := now.Add(-time.Minute)
 	end := now.Add(time.Minute)
 
-	// A production filter should find the prod row AND the legacy row,
-	// but not the staging row.
-	res, err := s.Search(SearchParams{Env: "production", Start: &start, End: &end, Limit: 50})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
+	check := func(stage string) {
+		t.Helper()
+		for _, tc := range []struct {
+			env  string
+			want []string
+		}{
+			{"production", []string{"prod hit"}},
+			{"staging", []string{"staging hit"}},
+			{"", []string{"prod hit", "staging hit", "unscoped row"}},
+		} {
+			res, err := s.Search(SearchParams{Env: tc.env, Start: &start, End: &end, Limit: 50})
+			if err != nil {
+				t.Fatalf("%s: Search env=%q: %v", stage, tc.env, err)
+			}
+			got := extractMessages(res.Entries)
+			slices.Sort(got)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("%s: env=%q matched %v, want %v", stage, tc.env, got, tc.want)
+			}
+		}
 	}
-	if res.Total != 2 {
-		t.Fatalf("env=production matched %d rows, want 2 (production + legacy), got messages: %v",
-			res.Total, extractMessages(res.Entries))
+	check("wal")
+	if err := s.SealCurrentHour(); err != nil {
+		t.Fatalf("SealCurrentHour: %v", err)
 	}
-
-	// A staging filter finds staging row + legacy row (same wildcard rule).
-	res, err = s.Search(SearchParams{Env: "staging", Start: &start, End: &end, Limit: 50})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	if res.Total != 2 {
-		t.Fatalf("env=staging matched %d rows, want 2 (staging + legacy), got messages: %v",
-			res.Total, extractMessages(res.Entries))
-	}
-
-	// No env filter returns all three.
-	res, err = s.Search(SearchParams{Start: &start, End: &end, Limit: 50})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	if res.Total != 3 {
-		t.Errorf("no env filter matched %d rows, want 3", res.Total)
-	}
+	check("sealed")
 }
 
 func extractMessages(es []chunk.Entry) []string {
@@ -470,7 +471,7 @@ func TestStoreCountByLevel_EnvFilter(t *testing.T) {
 		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "production", Message: "prod1"},
 		{Ts: now.UnixMilli(), Level: "error", Service: "api", Env: "production", Message: "prod2"},
 		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "staging", Message: "staging1"},
-		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "", Message: "legacy1"}, // legacy wildcard
+		{Ts: now.UnixMilli(), Level: "info", Service: "api", Env: "", Message: "unscoped1"}, // matches no env filter
 	}
 	if _, err := s.Ingest(entries); err != nil {
 		t.Fatalf("Ingest: %v", err)
@@ -488,23 +489,22 @@ func TestStoreCountByLevel_EnvFilter(t *testing.T) {
 		t.Errorf("unfiltered counts = %+v, want info=3 error=1", counts)
 	}
 
-	// Production filter: 2 prod + 1 legacy (wildcard) = 3 total.
-	// Breakdown: info from prod + info from legacy = 2 info; error from prod = 1 error.
+	// Production filter: only the two production rows.
 	counts, err = s.CountByLevel(start, end, "", "production")
 	if err != nil {
 		t.Fatalf("CountByLevel env=production: %v", err)
 	}
-	if counts["info"] != 2 || counts["error"] != 1 {
-		t.Errorf("env=production counts = %+v, want info=2 error=1", counts)
+	if counts["info"] != 1 || counts["error"] != 1 {
+		t.Errorf("env=production counts = %+v, want info=1 error=1", counts)
 	}
 
-	// Staging filter: 1 staging + 1 legacy = 2 total.
+	// Staging filter: only the staging row.
 	counts, err = s.CountByLevel(start, end, "", "staging")
 	if err != nil {
 		t.Fatalf("CountByLevel env=staging: %v", err)
 	}
-	if counts["info"] != 2 {
-		t.Errorf("env=staging counts = %+v, want info=2", counts)
+	if counts["info"] != 1 {
+		t.Errorf("env=staging counts = %+v, want info=1", counts)
 	}
 }
 

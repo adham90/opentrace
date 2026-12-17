@@ -241,10 +241,11 @@ var actionParams = map[string]map[string][]ParamSpec{
 		"health": {req("server_id", "string", "Server UUID")},
 	},
 	"setup": {
-		"status": nil,
-		"detect": {arg("files", "string", "Comma-separated project files, e.g. Gemfile,package.json")},
-		"guide":  {req("framework", "string", "rails, node, express, nextjs, django, fastapi, python or go")},
-		"verify": nil,
+		"status":   nil,
+		"detect":   {arg("files", "string", "Comma-separated project files, e.g. Gemfile,package.json")},
+		"guide":    {req("framework", "string", "rails, node, express, nextjs, django, fastapi, python or go")},
+		"db_guide": {req("database", "string", "postgres, mysql or redis")},
+		"verify":   nil,
 	},
 	"deep_capture": {
 		"request_capture": {req("log_id", "integer", "Log entry ID")},
@@ -267,6 +268,16 @@ var actionParams = map[string]map[string][]ParamSpec{
 		"update_retention":  {req("config", "object", "Retention policy")},
 	},
 	"admin": {
+		"settings": nil,
+		"activity": nil,
+		"notifications": {
+			arg("provider", "string", "telegram or slack; omit to list channels"),
+			arg("bot_token", "string", "Telegram bot token (configures the channel)"),
+			arg("chat_id", "string", "Telegram chat ID (configures the channel)"),
+			arg("webhook_url", "string", "Slack incoming webhook URL (configures the channel)"),
+			arg("enabled", "boolean", "Enable or disable the channel"),
+			arg("test", "boolean", "Send a test message"),
+		},
 		"update_retention": {req("retention_days", "integer", "Days to keep logs")},
 		"users":            nil,
 		"update_role":      {req("user_id", "string", "OpenTrace user ID (from users)"), req("role", "string", "admin or member")},

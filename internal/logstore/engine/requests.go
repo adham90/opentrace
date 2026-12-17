@@ -51,7 +51,10 @@ func (s *Store) collectMatching(params SearchParams) ([]chunk.Entry, bool, error
 	params.Limit = 0
 	params.Offset = 0
 
-	segs, walPaths := s.queryView(*params.Start, *params.End)
+	segs, walPaths, err := s.queryView(*params.Start, *params.End)
+	if err != nil {
+		return nil, false, err
+	}
 
 	var out []chunk.Entry
 	truncated := false
@@ -135,7 +138,10 @@ func (s *Store) collectMatchingTop(params SearchParams, column string, n int) ([
 	scan := params
 	scan.Limit, scan.Offset = 0, 0
 
-	segs, walPaths := s.queryView(*scan.Start, *scan.End)
+	segs, walPaths, err := s.queryView(*scan.Start, *scan.End)
+	if err != nil {
+		return nil, false, err
+	}
 
 	var out []chunk.Entry
 	truncated := false
@@ -256,7 +262,10 @@ func (s *Store) AggregateRequests(params SearchParams) (RequestAggregate, error)
 	scan.Limit, scan.Offset = 0, 0
 
 	agg := RequestAggregate{}
-	segs, walPaths := s.queryView(*scan.Start, *scan.End)
+	segs, walPaths, err := s.queryView(*scan.Start, *scan.End)
+	if err != nil {
+		return RequestAggregate{}, err
+	}
 	scanned := 0
 
 	for _, seg := range segs {

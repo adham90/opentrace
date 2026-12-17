@@ -78,7 +78,7 @@ type Store struct {
 func NewStore(dataDir string, opts Options) (*Store, error) {
 	opts = opts.normalized()
 	if opts.Reader {
-		return newReaderStore(dataDir, opts), nil
+		return newReaderStore(dataDir, opts)
 	}
 	ring := NewRingBuffer()
 
@@ -87,7 +87,7 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("init WAL writer: %w", err)
 	}
 
-	segments, err := newSegmentManager(dataDir, opts.SealChunkEntries)
+	segments, err := newSegmentManagerBlocks(dataDir, opts.SealChunkEntries, opts.blockRows)
 	if err != nil {
 		writer.Close()
 		return nil, fmt.Errorf("init segment manager: %w", err)
@@ -119,11 +119,12 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 
 // newReaderStore opens dataDir for queries only. It creates, renames, deletes
 // and fsyncs nothing: there is no WAL writer, no recovery and no live sealer,
-// and a missing directory reads as empty.
-func newReaderStore(dataDir string, opts Options) *Store {
+// and a missing directory reads as empty. Like the owner, it refuses a
+// directory holding segments in a storage format this build does not read.
+func newReaderStore(dataDir string, opts Options) (*Store, error) {
 	s := &Store{
 		dataDir:      dataDir,
-		segments:     &SegmentManager{dataDir: dataDir, chunkEntries: opts.SealChunkEntries},
+		segments:     &SegmentManager{dataDir: dataDir, chunkEntries: opts.SealChunkEntries, blockRows: opts.blockRows},
 		ring:         NewRingBuffer(),
 		pendingSeals: make(map[int64]string),
 		live:         make(map[int64]*liveSegment),
@@ -136,7 +137,11 @@ func newReaderStore(dataDir string, opts Options) *Store {
 	if opts.MaxConcurrentQueries > 0 {
 		s.querySem = make(chan struct{}, opts.MaxConcurrentQueries)
 	}
-	return s
+	if _, _, err := s.readerView(); err != nil {
+		s.reader.close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // Close shuts down the store gracefully.
@@ -231,7 +236,7 @@ func (s *Store) sealPending(hour int64, path string, rows int) error {
 	var err error
 	switch {
 	case ls == nil:
-		meta, err = sealWAL(path, hour, s.opts.SealChunkEntries)
+		meta, err = sealWAL(path, hour, s.opts.SealChunkEntries, s.opts.blockRows)
 	case ls.walPath == path:
 		meta, err = s.sealLivePrefix(ls, rows)
 	default:

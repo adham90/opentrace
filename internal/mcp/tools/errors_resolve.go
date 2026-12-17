@@ -53,7 +53,7 @@ func ErrorsResolve(ctx context.Context, deps ErrorsDeps, args map[string]any) (*
 // env means every env" is dangerous: resolving a fingerprint that exists in
 // both staging and production would silently close the production incident
 // too. So a scoped caller always writes exactly its own env, and an unscoped
-// caller (tests, legacy wildcard tokens, the web UI) keeps blanket behaviour.
+// caller (tests, internal callers) keeps blanket behaviour.
 func resolveWriteEnv(ctx context.Context, deps ErrorsDeps, args map[string]any, fingerprint string) (string, error) {
 	env, err := ResolveEnv(ctx, args)
 	if err != nil {

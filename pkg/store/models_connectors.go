@@ -27,6 +27,11 @@ const (
 	StatusError        ConnectorStatus = "error"
 )
 
+// SharedConnectorEnv is the DataSource.Environment value of a connector shared
+// by every environment. It names no environment of its own, so it is never a
+// valid token scope or a target for single-env writes.
+const SharedConnectorEnv = "*"
+
 type DataSource struct {
 	bun.BaseModel `bun:"table:data_sources" json:"-"`
 	ID            uuid.UUID       `bun:"id,pk" json:"id"`
@@ -37,7 +42,7 @@ type DataSource struct {
 	StatusMessage *string         `bun:"status_message" json:"status_message,omitempty"`
 	LastTestedAt  *time.Time      `bun:"last_tested_at" json:"last_tested_at,omitempty"`
 	// Environment pins this connector to a single env ("staging", "production",
-	// etc.) or the wildcard "*" for shared infrastructure (e.g. an analytics
+	// etc.) or SharedConnectorEnv ("*") for shared infrastructure (e.g. an analytics
 	// warehouse queried from every env). See decision #7 in
 	// docs/multi-env-support.md for the bidirectional enforcement rules.
 	Environment string    `bun:"environment" json:"environment,omitempty"`

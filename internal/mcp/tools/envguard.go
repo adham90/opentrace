@@ -16,10 +16,10 @@ import (
 // true, mirroring ResolveEnv's test fallback so handlers invoked without the
 // auth middleware keep working.
 //
-// A record whose environment is empty is only readable by a wildcard or
-// unscoped caller; a token pinned to specific env(s) is denied. That is the
-// safe default for legacy / unknown-env rows: a staging-scoped token must never
-// be handed a row that might belong to production.
+// A record whose environment is empty is only readable by an unscoped caller;
+// a token is always pinned to specific env(s) and is denied. That is the safe
+// default for unknown-env rows: a staging-scoped token must never be handed a
+// row that might belong to production.
 func scopeAllowsEnv(ctx context.Context, env string) bool {
 	scope, ok := envscope.FromOK(ctx)
 	if !ok {
@@ -29,15 +29,12 @@ func scopeAllowsEnv(ctx context.Context, env string) bool {
 }
 
 // scopeIsPinned reports whether the caller is restricted to specific
-// environments — i.e. a scope is attached and it is not the legacy wildcard.
+// environments, which is true whenever a scope is attached.
 //
 // Handlers use it to decide whether cross-env data has to be filtered out or
-// withheld. When no scope is attached (unit tests, non-MCP callers) or the
-// token is a wildcard, nothing needs withholding, mirroring scopeAllowsEnv.
+// withheld. When no scope is attached (unit tests, non-MCP callers) nothing
+// needs withholding, mirroring scopeAllowsEnv.
 func scopeIsPinned(ctx context.Context) bool {
-	scope, ok := envscope.FromOK(ctx)
-	if !ok {
-		return false
-	}
-	return !scope.AllowsAll()
+	_, ok := envscope.FromOK(ctx)
+	return ok
 }

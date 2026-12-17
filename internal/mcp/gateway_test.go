@@ -667,68 +667,6 @@ func TestGateway_PostProcess_BriefOnly(t *testing.T) {
 	}
 }
 
-func TestGateway_Handler_QuietFromParams(t *testing.T) {
-	gw := NewGateway()
-	handler := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		resp := map[string]any{
-			"data":            "test",
-			"suggested_tools": []any{"logs"},
-		}
-		data, _ := json.Marshal(resp)
-		return NewToolResultText(string(data)), nil
-	}
-	gw.Register("logs", handler, GatewayEntry{})
-
-	gwHandler := gw.Handler()
-	req := MakeCallToolRequest("opentrace", map[string]any{
-		"tool":   "logs",
-		"params": map[string]any{"quiet": true},
-	})
-	result, err := gwHandler(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	tc := result.Content[0].(*mcp.TextContent)
-	var data map[string]any
-	if err := json.Unmarshal([]byte(tc.Text), &data); err != nil {
-		t.Fatalf("JSON parse: %v", err)
-	}
-	if _, ok := data["suggested_tools"]; ok {
-		t.Error("quiet from params should remove suggested_tools")
-	}
-}
-
-func TestGateway_Handler_DetailFromParams(t *testing.T) {
-	gw := NewGateway()
-	handler := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		resp := map[string]any{
-			"items": []any{1, 2, 3, 4, 5},
-		}
-		data, _ := json.Marshal(resp)
-		return NewToolResultText(string(data)), nil
-	}
-	gw.Register("logs", handler, GatewayEntry{})
-
-	gwHandler := gw.Handler()
-	req := MakeCallToolRequest("opentrace", map[string]any{
-		"tool":   "logs",
-		"params": map[string]any{"detail": "brief"},
-	})
-	result, err := gwHandler(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	tc := result.Content[0].(*mcp.TextContent)
-	var data map[string]any
-	if err := json.Unmarshal([]byte(tc.Text), &data); err != nil {
-		t.Fatalf("JSON parse: %v", err)
-	}
-	items := data["items"].([]any)
-	if len(items) != 3 {
-		t.Errorf("brief from params should truncate; got %d items", len(items))
-	}
-}
-
 func TestGateway_Register_MultipleTools(t *testing.T) {
 	gw := NewGateway()
 	for _, name := range []string{"logs", "errors", "db", "admin"} {

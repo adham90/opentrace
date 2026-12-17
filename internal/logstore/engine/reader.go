@@ -64,13 +64,17 @@ func newReaderState(dataDir string) *readerState {
 // concurrent refresh that already counts an hour as sealed whose WAL this one
 // returned. dropped lists the WAL paths the previous refresh used that are
 // gone now.
-func (r *readerState) refresh(sm *SegmentManager) (view *SegmentManager, srcs []walSource, dropped []string) {
+//
+// A sealed segment in a storage format this build does not read fails the
+// refresh with a *FormatError, as it fails the owner's startup: leaving it out
+// would answer queries as if its hour held nothing.
+func (r *readerState) refresh(sm *SegmentManager) (view *SegmentManager, srcs []walSource, dropped []string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	dirs, err := os.ReadDir(r.dataDir)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		slog.Warn("log reader: cannot list data dir", "error", err)
+	dirs, lerr := os.ReadDir(r.dataDir)
+	if lerr != nil && !errors.Is(lerr, fs.ErrNotExist) {
+		slog.Warn("log reader: cannot list data dir", "error", lerr)
 	}
 	var segs []*LoadedSegment
 	srcs = []walSource{}
@@ -89,7 +93,11 @@ func (r *readerState) refresh(sm *SegmentManager) (view *SegmentManager, srcs []
 		}
 		dirSrcs, sealed := r.resolveHour(dir)
 		if sealed {
-			if seg := r.loadSegment(dir, d.Name(), hour); seg != nil {
+			seg, ferr := r.loadSegment(dir, d.Name(), hour)
+			if ferr != nil && err == nil {
+				err = ferr
+			}
+			if seg != nil {
 				segs = append(segs, seg)
 				seenSegs[d.Name()] = true
 			}
@@ -118,7 +126,7 @@ func (r *readerState) refresh(sm *SegmentManager) (view *SegmentManager, srcs []
 
 	sort.Slice(segs, func(i, j int) bool { return segs[i].Hour < segs[j].Hour })
 	sm.replace(segs)
-	return &SegmentManager{dataDir: r.dataDir, segments: segs}, srcs, dropped
+	return &SegmentManager{dataDir: r.dataDir, segments: segs}, srcs, dropped, err
 }
 
 // resolveHour returns the WAL sources of an hour directory, or sealed=true
@@ -184,31 +192,35 @@ func (r *readerState) pin(path string) (*os.File, error) {
 	return f, nil
 }
 
-// loadSegment reads a sealed directory's meta.json once and caches it.
+// loadSegment reads a sealed directory's meta.json once and caches it. A
+// segment in another storage format is not cached and returns a *FormatError.
 // Caller holds r.mu.
-func (r *readerState) loadSegment(dir, name string, hour int64) *LoadedSegment {
+func (r *readerState) loadSegment(dir, name string, hour int64) (*LoadedSegment, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
 		slog.Warn("log reader: cannot read meta.json", "dir", name, "error", err)
-		return nil
+		return nil, nil
 	}
 	var meta SegmentMeta
 	if err := json.Unmarshal(data, &meta); err != nil {
 		slog.Warn("log reader: invalid meta.json", "dir", name, "error", err)
-		return nil
+		return nil, nil
+	}
+	if meta.FormatVersion != segmentFormatVersion {
+		return nil, &FormatError{DataDir: r.dataDir, Segment: name, Version: meta.FormatVersion}
 	}
 	seg := &LoadedSegment{Hour: hour, DirName: name, DirPath: dir, Meta: &meta}
 	r.segments[name] = seg
-	return seg
+	return seg, nil
 }
 
 // readerView refreshes a reader store's view of its directory.
-func (s *Store) readerView() (*SegmentManager, []walSource) {
-	view, srcs, dropped := s.reader.refresh(s.segments)
+func (s *Store) readerView() (*SegmentManager, []walSource, error) {
+	view, srcs, dropped, err := s.reader.refresh(s.segments)
 	for _, path := range dropped {
 		s.walCache.forget(path)
 	}
-	return view, srcs
+	return view, srcs, err
 }
 
 // close releases every pinned handle. Queries must have finished.

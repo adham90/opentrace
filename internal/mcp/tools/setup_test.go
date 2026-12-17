@@ -82,7 +82,6 @@ func TestHandleSetupStatus_EnvScope(t *testing.T) {
 	}{
 		{"single_env_no_warning", []string{"production"}, "single", ""},
 		{"multi_env_requires_explicit", []string{"staging", "production"}, "multi", "must specify environment"},
-		{"legacy_wildcard_deprecated", []string{"*"}, "legacy_wildcard", "deprecated wildcard"},
 		{"denied_has_warning", []string{}, "denied", "no environment scope"},
 	}
 

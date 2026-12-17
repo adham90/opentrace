@@ -127,28 +127,28 @@ const (
 // CommitHash fields are kept for filtering/display and stream matching.
 type Watch struct {
 	bun.BaseModel       `bun:"table:watches" json:"-"`
-	ID                  string              `bun:"id,pk" json:"id"`
-	ConditionsJSON      json.RawMessage     `bun:"conditions_json" json:"conditions"`
-	Service             string              `bun:"service" json:"service,omitempty"`
-	Endpoint            string              `bun:"endpoint" json:"endpoint,omitempty"`
-	Environment         string              `bun:"environment" json:"environment,omitempty"`
-	CommitHash          string              `bun:"commit_hash" json:"commit_hash,omitempty"`
-	Duration            string              `bun:"duration" json:"duration"`
-	Urgency             WatchUrgency        `bun:"urgency" json:"urgency"`
-	CheckInterval       string              `bun:"check_interval" json:"check_interval"`
-	BaselineWindow      string              `bun:"baseline_window" json:"baseline_window"`
-	MinConsecutive      int                 `bun:"min_consecutive" json:"min_consecutive"`
-	Status              WatchStatus         `bun:"status" json:"status"`
-	BaselineJSON        *WatchBaseline      `bun:"baseline_json" json:"baseline,omitempty"`
-	ConsecutiveBreaches int                 `bun:"consecutive_breaches" json:"consecutive_breaches"`
-	CurrentValue        *float64            `bun:"current_value" json:"current_value,omitempty"`
-	ExpiresAt           *time.Time          `bun:"expires_at" json:"expires_at,omitempty"`
-	CreatedBy           string              `bun:"created_by" json:"created_by,omitempty"`
-	SessionID           string              `bun:"session_id" json:"session_id,omitempty"`
-	LastCheckedAt       *time.Time          `bun:"last_checked_at" json:"last_checked_at,omitempty"`
-	NextCheckAt         *time.Time          `bun:"next_check_at" json:"next_check_at,omitempty"`
-	CreatedAt           time.Time           `bun:"created_at" json:"created_at"`
-	UpdatedAt           time.Time           `bun:"updated_at" json:"updated_at"`
+	ID                  string          `bun:"id,pk" json:"id"`
+	ConditionsJSON      json.RawMessage `bun:"conditions_json" json:"conditions"`
+	Service             string          `bun:"service" json:"service,omitempty"`
+	Endpoint            string          `bun:"endpoint" json:"endpoint,omitempty"`
+	Environment         string          `bun:"environment" json:"environment,omitempty"`
+	CommitHash          string          `bun:"commit_hash" json:"commit_hash,omitempty"`
+	Duration            string          `bun:"duration" json:"duration"`
+	Urgency             WatchUrgency    `bun:"urgency" json:"urgency"`
+	CheckInterval       string          `bun:"check_interval" json:"check_interval"`
+	BaselineWindow      string          `bun:"baseline_window" json:"baseline_window"`
+	MinConsecutive      int             `bun:"min_consecutive" json:"min_consecutive"`
+	Status              WatchStatus     `bun:"status" json:"status"`
+	BaselineJSON        *WatchBaseline  `bun:"baseline_json" json:"baseline,omitempty"`
+	ConsecutiveBreaches int             `bun:"consecutive_breaches" json:"consecutive_breaches"`
+	CurrentValue        *float64        `bun:"current_value" json:"current_value,omitempty"`
+	ExpiresAt           *time.Time      `bun:"expires_at" json:"expires_at,omitempty"`
+	CreatedBy           string          `bun:"created_by" json:"created_by,omitempty"`
+	SessionID           string          `bun:"session_id" json:"session_id,omitempty"`
+	LastCheckedAt       *time.Time      `bun:"last_checked_at" json:"last_checked_at,omitempty"`
+	NextCheckAt         *time.Time      `bun:"next_check_at" json:"next_check_at,omitempty"`
+	CreatedAt           time.Time       `bun:"created_at" json:"created_at"`
+	UpdatedAt           time.Time       `bun:"updated_at" json:"updated_at"`
 }
 
 // CreateWatchParams defines the input for creating a watch.
@@ -213,9 +213,10 @@ type WatchAlert struct {
 	CreatedAt          time.Time            `bun:"created_at" json:"created_at"`
 }
 
-// Convenience accessors for backward-compatible reads from conditions_snapshot.
-func (a WatchAlert) TriggerMetric() string  { return jsonField(a.ConditionsSnapshot, "metric") }
-func (a WatchAlert) TriggerValue() float64  { return jsonFloat(a.ConditionsSnapshot, "actual_value") }
+// Convenience accessors for the triggering values in conditions_snapshot,
+// used by alert notifications.
+func (a WatchAlert) TriggerMetric() string   { return jsonField(a.ConditionsSnapshot, "metric") }
+func (a WatchAlert) TriggerValue() float64   { return jsonFloat(a.ConditionsSnapshot, "actual_value") }
 func (a WatchAlert) ThresholdValue() float64 { return jsonFloat(a.ConditionsSnapshot, "threshold") }
 
 // CreateWatchAlertParams defines the input for creating a watch alert.

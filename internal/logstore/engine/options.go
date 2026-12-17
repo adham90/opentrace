@@ -3,6 +3,7 @@ package engine
 import (
 	"time"
 
+	"github.com/adham90/opentrace/internal/logstore/chunk"
 	"github.com/adham90/opentrace/internal/logstore/ingest"
 )
 
@@ -81,6 +82,10 @@ type Options struct {
 	// live sealer and leaves the open hour's chunk files alone: both belong to
 	// the owner, and touching them would race its sealing.
 	Reader bool
+
+	// blockRows is the column block size of sealed chunks; zero means
+	// chunk.DefaultBlockRows. Tests shrink it to get many blocks per chunk.
+	blockRows int
 }
 
 // DefaultOptions returns the configuration a Store uses out of the box.
@@ -110,6 +115,9 @@ func (o Options) normalized() Options {
 		o.MaxScanRows = defaultMaxScanRows
 	}
 	o.SealChunkEntries = effectiveSealChunkEntries(o.SealChunkEntries)
+	if o.blockRows <= 0 {
+		o.blockRows = chunk.DefaultBlockRows
+	}
 	if o.LiveSealEntries <= 0 {
 		o.LiveSealEntries = min(o.SealChunkEntries, defaultLiveSealEntries)
 	}

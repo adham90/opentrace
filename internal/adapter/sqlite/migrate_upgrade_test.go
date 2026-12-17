@@ -165,6 +165,11 @@ func TestUpgradeFromLegacyInstall(t *testing.T) {
 			scalar[int](t, db, `SELECT MAX(version) FROM schema_version`), want)
 	}
 
+	// The pre-multi-env wildcard scope is now an explicit one.
+	if got := scalar[string](t, db, `SELECT allowed_environments FROM users WHERE id='u-1'`); got != `["production"]` {
+		t.Errorf("users.allowed_environments = %s, want [\"production\"]", got)
+	}
+
 	// (a) every ConnectorType is now insertable.
 	for _, typ := range []string{"logs", "database", "mysql", "redis", "turso", "monitoring", "server_metrics"} {
 		id := "new-" + typ

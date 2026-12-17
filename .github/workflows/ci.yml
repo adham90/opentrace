@@ -30,6 +30,20 @@ jobs:
       - name: Go vet
         run: go vet ./...
 
+  # The unit job runs with -short, which skips every Docker test. This one runs
+  # the S3 backup round trip against a real S3 server in a container.
+  s3-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      - name: S3 backup integration test
+        run: go test -race -count=1 -run TestMinIOBackupAndRestore ./internal/backup/remote/
+
   go-sdk:
     runs-on: ubuntu-latest
     defaults:

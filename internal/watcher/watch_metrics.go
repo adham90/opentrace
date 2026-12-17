@@ -30,7 +30,7 @@ func NewWatchMetrics(logStore store.LogStore) *WatchMetrics {
 
 // Measure computes the given metric for the specified service/endpoint/env
 // over the window ending now. environment scopes log-store queries to a single
-// env — pass "" to match every env (used only in tests and legacy paths).
+// env — pass "" to match every env.
 func (m *WatchMetrics) Measure(ctx context.Context, metric store.WatchMetric, service, endpoint, environment string, window time.Duration) (float64, error) {
 	end := time.Now().UTC()
 	return m.MeasureRange(ctx, metric, service, endpoint, environment, end.Add(-window), end)

@@ -7,6 +7,7 @@ import (
 
 	"github.com/adham90/opentrace/internal/connector"
 	"github.com/adham90/opentrace/internal/mcp/envscope"
+	"github.com/adham90/opentrace/pkg/store"
 )
 
 // fakeDBConnector implements DataSource + QueryExecutor + ControlExecutor +
@@ -117,7 +118,7 @@ func TestDatabaseTool_AllowsInScopeConnector(t *testing.T) {
 
 func TestDatabaseTool_SharedConnectorAlwaysAllowed(t *testing.T) {
 	// A "*"-env (shared) connector is queryable from any scope.
-	fake := &fakeDBConnector{env: envscope.WildcardEnv}
+	fake := &fakeDBConnector{env: store.SharedConnectorEnv}
 	deps := DatabaseDeps{Registry: registryWith(fake)}
 	ctx := envscope.With(context.Background(), envscope.EnvScope{Allowed: []string{"staging"}})
 

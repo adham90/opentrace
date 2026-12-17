@@ -29,6 +29,12 @@ type SegmentMeta struct {
 	Dicts         map[string][]string `json:"dictionaries"`
 }
 
+// segmentFormatVersion is the on-disk format of segments this build writes
+// and the only one it reads: v3 is block-granular chunk files (chunk format
+// v3) with per-block ID filters in a v2 sidecar. Earlier segments are refused
+// at startup (see SegmentManager.scan) rather than read.
+const segmentFormatVersion = 3
+
 // effectiveSealChunkEntries resolves the physical row-group size for newly
 // sealed segments. It may be smaller than the logical ID chunk size; GetByID
 // resolves through meta.json ID ranges, so existing 50k chunks and new small
@@ -82,11 +88,12 @@ type HBucket struct {
 // Seal reads a WAL file, writes columnar chunks + inverted index + meta.json,
 // using full-size physical chunks. This is the 2-pass streaming seal process.
 func Seal(walPath string, segmentHour int64) (*SegmentMeta, error) {
-	return sealWAL(walPath, segmentHour, chunkSize)
+	return sealWAL(walPath, segmentHour, chunkSize, chunk.DefaultBlockRows)
 }
 
-// sealWAL is Seal with an explicit physical row-group size.
-func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta, error) {
+// sealWAL is Seal with an explicit physical row-group size and column block
+// size.
+func sealWAL(walPath string, segmentHour int64, chunkEntries, blockRows int) (*SegmentMeta, error) {
 	segDir := filepath.Dir(walPath)
 	segName := SegmentDirName(segmentHour)
 
@@ -127,7 +134,7 @@ func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta,
 		// Within that boundary IDs are contiguous, so meta.IDRange can map an ID
 		// to its physical row without changing the composite ID format.
 		limit := min(physicalChunkSize, chunkSize-(total%chunkSize))
-		cw := newChunkWriter(limit)
+		cw := newChunkWriter(limit, blockRows)
 		n := cw.fill(sc, limit, &row)
 		if n == 0 {
 			break
@@ -244,7 +251,7 @@ type metaAccumulator struct {
 func newMetaAccumulator(segName string, chunkEntries int) *metaAccumulator {
 	return &metaAccumulator{
 		meta: &SegmentMeta{
-			FormatVersion: 2,
+			FormatVersion: segmentFormatVersion,
 			ChunkEntries:  chunkEntries,
 			Segment:       segName,
 			Counts: MetaCounts{
@@ -389,9 +396,9 @@ func (a *metaAccumulator) snapshot() *SegmentMeta {
 
 // chunkWriter accumulates one chunk a row at a time and writes it: the
 // column file, its inverted index, its skip metadata and filter sidecar. It
-// keeps the columns in encoded form and the stats as sets, never the rows, so
-// a seal's working set no longer grows with a chunk's worth of decoded
-// entries.
+// keeps the open column block in encoded form, finished blocks compressed and
+// the stats as sets, never the rows, so a seal's working set no longer grows
+// with a chunk's worth of decoded entries.
 type chunkWriter struct {
 	cols  *chunk.Builder
 	idx   *index.Builder
@@ -401,11 +408,13 @@ type chunkWriter struct {
 	meta *metaAccumulator
 }
 
-func newChunkWriter(rows int) *chunkWriter {
+// newChunkWriter returns a writer for a chunk of about rows rows, its columns
+// in blocks of blockRows rows.
+func newChunkWriter(rows, blockRows int) *chunkWriter {
 	return &chunkWriter{
-		cols:  chunk.NewBuilder(rows),
+		cols:  chunk.NewBuilder(rows, blockRows),
 		idx:   index.NewBuilder(),
-		stats: newChunkStatsBuilder(),
+		stats: newChunkStatsBuilder(blockRows),
 		meta:  newMetaAccumulator("", 0),
 	}
 }

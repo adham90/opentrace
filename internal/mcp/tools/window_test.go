@@ -5,21 +5,18 @@ import (
 	"time"
 )
 
-// Several log tools read only "time_range" and silently ignored "since", so a
-// caller asking for 24h got a 1h answer with no sign of the substitution.
-// ResolveWindow is the one place that decision is made now.
-func TestResolveWindow_AcceptsEveryName(t *testing.T) {
-	for _, key := range []string{"since", "time_range", "timeframe"} {
-		got, label, err := ResolveWindow(map[string]any{key: "6h"}, "1h")
-		if err != nil {
-			t.Fatalf("%s: %v", key, err)
-		}
-		if d := time.Since(got); d < 5*time.Hour+50*time.Minute || d > 6*time.Hour+10*time.Minute {
-			t.Errorf("%s=6h resolved to %v ago", key, d)
-		}
-		if label == "" {
-			t.Errorf("%s: window label is empty", key)
-		}
+// ResolveWindow is the one place a tool's window is decided: "since" must be
+// honoured rather than silently replaced by the default.
+func TestResolveWindow_UsesSince(t *testing.T) {
+	got, label, err := ResolveWindow(map[string]any{"since": "6h"}, "1h")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if d := time.Since(got); d < 5*time.Hour+50*time.Minute || d > 6*time.Hour+10*time.Minute {
+		t.Errorf("since=6h resolved to %v ago", d)
+	}
+	if label == "" {
+		t.Error("window label is empty")
 	}
 }
 
@@ -43,17 +40,5 @@ func TestResolveWindow_RejectsMalformed(t *testing.T) {
 		if _, _, err := ResolveWindow(map[string]any{"since": bad}, "1h"); err == nil {
 			t.Errorf("since=%q was accepted; it should be rejected, not defaulted", bad)
 		}
-	}
-}
-
-// "since" wins over the legacy names when more than one is supplied, matching
-// GetSinceParam's documented priority.
-func TestResolveWindow_SincePriority(t *testing.T) {
-	got, _, err := ResolveWindow(map[string]any{"since": "2h", "time_range": "48h"}, "1h")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if d := time.Since(got); d > 3*time.Hour {
-		t.Errorf("resolved to %v ago; since=2h should win over time_range=48h", d)
 	}
 }

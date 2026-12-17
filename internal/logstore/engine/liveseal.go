@@ -143,7 +143,7 @@ func (s *Store) extendLive(ls *liveSegment, limit int64, avail, chunkRows int, f
 			}
 			target = min(target, left)
 		}
-		cw := newChunkWriter(target)
+		cw := newChunkWriter(target, s.opts.blockRows)
 		n := cw.fill(sc, target, &row)
 		if n == 0 || (fullOnly && n < target) {
 			break

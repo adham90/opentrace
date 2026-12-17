@@ -3,6 +3,7 @@ package chunk
 import (
 	"encoding/binary"
 	"fmt"
+	"os"
 	"strconv"
 
 	enc "github.com/adham90/opentrace/internal/logstore/encoding"
@@ -10,17 +11,29 @@ import (
 
 // Builder accumulates a chunk a row at a time and writes it as a column file.
 //
-// It keeps each column in its encoded-as-you-go form (integers, dictionary
-// indices, length-prefixed bytes) rather than the rows themselves, so a seal
-// can stream WAL records through it instead of holding the whole chunk as
-// decoded entries — a 600-byte struct plus a dozen strings per row. Writer is
-// built on it, so both produce identical files.
+// It keeps only the open column block in its encoded-as-you-go form
+// (integers, dictionary indices, length-prefixed bytes) and encodes each block
+// as soon as it fills, so a seal can stream WAL records through it instead of
+// holding the whole chunk as decoded entries — a 600-byte struct plus a dozen
+// strings per row. Writer is built on it, so both produce identical files.
 type Builder struct {
-	n    int
-	cols []columnBuilder
+	n int
+	// blockRows is the v3 column block size; zero builds the legacy v2
+	// format, one frame per column, encoded when the chunk is written.
+	blockRows int
+	cols      []columnBuilder
+	// open is the number of rows in the block being built.
+	open int
+	// data holds the encoded block groups in file order, size bytes in all
+	// (data is dropped once written); directory records their extents.
+	data      []byte
+	size      int
+	directory []DirectoryEntry
+	err       error
 }
 
-// columnBuilder holds one column; which fields are used depends on its type.
+// columnBuilder holds one column of the open block; which fields are used
+// depends on its type.
 type columnBuilder struct {
 	def    ColumnDef
 	str    func(*Entry) string
@@ -32,10 +45,17 @@ type columnBuilder struct {
 	bools  enc.SparseBoolBuilder
 }
 
-// NewBuilder returns an empty builder sized for about sizeHint rows.
-func NewBuilder(sizeHint int) *Builder {
-	b := &Builder{cols: make([]columnBuilder, len(Schema))}
+// NewBuilder returns an empty builder sized for about sizeHint rows, writing
+// columns in blocks of blockRows rows (chunk format v3), or as one frame per
+// column (v2) when blockRows is below one.
+func NewBuilder(sizeHint, blockRows int) *Builder {
+	blockRows = max(blockRows, 0)
+	if blockRows > 0 {
+		sizeHint = min(sizeHint, blockRows)
+	}
+	b := &Builder{blockRows: blockRows, cols: make([]columnBuilder, len(Schema)), directory: make([]DirectoryEntry, len(Schema))}
 	for i, def := range Schema {
+		b.directory[i] = DirectoryEntry{Name: def.Name, Type: def.Type, Offset: HeaderSize}
 		c := &b.cols[i]
 		c.def = def
 		c.str = stringField(def.Name)
@@ -59,9 +79,11 @@ func NewBuilder(sizeHint int) *Builder {
 func (b *Builder) Len() int { return b.n }
 
 // Add appends a row. Nothing retains e: values are copied into the columns,
-// except distinct dictionary values, which are retained as given.
+// except the open block's distinct dictionary values, which are retained as
+// given until the block is encoded.
 func (b *Builder) Add(e *Entry) {
 	b.n++
+	b.open++
 	for i := range b.cols {
 		c := &b.cols[i]
 		switch c.def.Type {
@@ -86,19 +108,112 @@ func (b *Builder) Add(e *Entry) {
 			c.sparse.AddBytes(body)
 		}
 	}
+	if b.open == b.blockRows {
+		b.flushBlock()
+	}
+}
+
+// flushBlock encodes the open block of every column, in schema order, onto
+// data and resets the columns for the next block.
+func (b *Builder) flushBlock() {
+	if b.err != nil {
+		return
+	}
+	for i := range b.cols {
+		c := &b.cols[i]
+		data, nulls, err := c.encode()
+		if err != nil {
+			b.err = fmt.Errorf("encode column %s: %w", c.def.Name, err)
+			return
+		}
+		off := uint64(HeaderSize + b.size)
+		b.data = append(b.data, data...)
+		b.size += len(data)
+		d := &b.directory[i]
+		if b.blockRows > 0 {
+			if len(d.Blocks) == 0 {
+				d.Offset = off
+			}
+			d.Blocks = append(d.Blocks, BlockExtent{Offset: off, Size: uint32(len(data))})
+		} else {
+			d.Offset = off
+		}
+		d.CompressedSize += uint32(len(data))
+		d.NullCount += uint32(nulls)
+		c.reset()
+	}
+	b.open = 0
+}
+
+// finish encodes whatever is still open: the last partial block, or the
+// whole chunk in the v2 format (which writes every column even with no rows).
+func (b *Builder) finish() error {
+	if b.open > 0 || b.blockRows == 0 {
+		b.flushBlock()
+	}
+	return b.err
+}
+
+// version is the chunk format version b writes.
+func (b *Builder) version() int {
+	if b.blockRows > 0 {
+		return Version
+	}
+	return LegacyVersion
+}
+
+// marshalDirectory returns the chunk's column directory.
+func (b *Builder) marshalDirectory() []byte {
+	return marshalDirectory(b.directory, b.version())
+}
+
+// header returns the chunk's file header, given where its directory starts.
+func (b *Builder) header(dirOffset uint64) []byte {
+	header := make([]byte, HeaderSize)
+	copy(header[0:4], Magic)
+	binary.LittleEndian.PutUint16(header[4:], uint16(b.version()))
+	binary.LittleEndian.PutUint32(header[8:], uint32(b.n))
+	binary.LittleEndian.PutUint16(header[12:], uint16(len(b.directory)))
+	binary.LittleEndian.PutUint64(header[16:], dirOffset)
+	binary.LittleEndian.PutUint32(header[headerBlockRowsOffset:], uint32(b.blockRows))
+	return header
 }
 
 // WriteFile writes the chunk to path and fsyncs it.
 func (b *Builder) WriteFile(path string) error {
-	w, err := createChunkFile(path, b.n)
+	if err := b.finish(); err != nil {
+		return err
+	}
+	f, err := os.Create(path)
 	if err != nil {
-		return err
+		return fmt.Errorf("create chunk: %w", err)
 	}
-	if err := w.writeColumns(b); err != nil {
-		w.f.Close()
-		return err
+	dirOffset := uint64(HeaderSize + b.size)
+	for _, part := range [][]byte{b.header(dirOffset), b.data, b.marshalDirectory()} {
+		if _, err := f.Write(part); err != nil {
+			f.Close()
+			return fmt.Errorf("write chunk: %w", err)
+		}
 	}
-	return w.Close()
+	b.data = nil
+	// Flush to disk before returning so the sealed chunk is durable; see
+	// Writer.Close.
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("fsync chunk: %w", err)
+	}
+	return f.Close()
+}
+
+// reset empties a column for the next block, keeping its buffers.
+func (c *columnBuilder) reset() {
+	c.ints = c.ints[:0]
+	c.block = c.block[:0]
+	if c.dict != nil {
+		c.dict.Reset()
+	}
+	c.sparse.Reset()
+	c.bools.Reset()
 }
 
 // encode returns a column's encoded bytes and null count.

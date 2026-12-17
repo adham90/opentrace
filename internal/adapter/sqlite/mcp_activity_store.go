@@ -206,13 +206,3 @@ func (s *mcpActivityStore) SetSuggestionTracking(ctx context.Context, invSession
 	).Exec(ctx)
 	return err
 }
-
-func (s *mcpActivityStore) UpdateFollowedBy(ctx context.Context, invSessionID string, stepIndex int, followedBy string) error {
-	_, err := s.db.NewRaw(`
-		UPDATE mcp_activity
-		SET followed_by = ?
-		WHERE investigation_session_id = ? AND step_index = ?`,
-		followedBy, invSessionID, stepIndex,
-	).Exec(ctx)
-	return err
-}

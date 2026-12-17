@@ -76,12 +76,13 @@ func applyScalarColumnFilters(c *chunkColumns, p SearchParams, rows []int) ([]in
 		if !c.hasColumn(f.col) {
 			return nil, nil
 		}
-		values, err := c.sparseStrings(f.col)
+		values, err := c.sparseStringsFor(f.col, rows)
 		if err != nil {
 			return nil, fmt.Errorf("read sparse column %s: %w", f.col, err)
 		}
-		rows = keepRows(rows, func(row int) bool {
-			return row < len(values) && f.match(values[row], f.value)
+		rows = keepRowsBy(rows, func(k, row int) bool {
+			v, ok := values.at(k, row)
+			return ok && f.match(v, f.value)
 		})
 		if len(rows) == 0 {
 			return nil, nil
@@ -102,12 +103,13 @@ func applyScalarColumnFilters(c *chunkColumns, p SearchParams, rows []int) ([]in
 		if f.min <= 0 {
 			continue
 		}
-		values, err := c.sparseInt64(f.col)
+		values, err := c.sparseInt64For(f.col, rows)
 		if err != nil {
 			return nil, fmt.Errorf("read sparse column %s: %w", f.col, err)
 		}
-		rows = keepRows(rows, func(row int) bool {
-			return row < len(values) && values[row] != nil && *values[row] >= int64(f.min)
+		rows = keepRowsBy(rows, func(k, row int) bool {
+			v, ok := values.at(k, row)
+			return ok && v != nil && *v >= int64(f.min)
 		})
 		if len(rows) == 0 {
 			return nil, nil
@@ -115,12 +117,13 @@ func applyScalarColumnFilters(c *chunkColumns, p SearchParams, rows []int) ([]in
 	}
 
 	if p.NPlusOneOnly {
-		values, err := c.sparseBool("n_plus_one")
+		values, err := c.sparseBoolFor("n_plus_one", rows)
 		if err != nil {
 			return nil, fmt.Errorf("read sparse column n_plus_one: %w", err)
 		}
-		rows = keepRows(rows, func(row int) bool {
-			return row < len(values) && values[row] != nil && *values[row]
+		rows = keepRowsBy(rows, func(k, row int) bool {
+			v, ok := values.at(k, row)
+			return ok && v != nil && *v
 		})
 		if len(rows) == 0 {
 			return nil, nil
@@ -128,12 +131,13 @@ func applyScalarColumnFilters(c *chunkColumns, p SearchParams, rows []int) ([]in
 	}
 
 	if p.SinceID > 0 {
-		ids, err := c.deltaInt64("id")
+		ids, err := c.idsFor(rows)
 		if err != nil {
 			return nil, fmt.Errorf("read id column: %w", err)
 		}
-		rows = keepRows(rows, func(row int) bool {
-			return row < len(ids) && ids[row] > p.SinceID
+		rows = keepRowsBy(rows, func(k, row int) bool {
+			id, ok := ids.at(k, row)
+			return ok && id > p.SinceID
 		})
 		if len(rows) == 0 {
 			return nil, nil
@@ -152,56 +156,33 @@ func applyScalarColumnFilters(c *chunkColumns, p SearchParams, rows []int) ([]in
 // filterRequestRows keeps the rows that describe an HTTP request, mirroring
 // isRequestEntry against the columns it reads.
 func filterRequestRows(c *chunkColumns, rows []int) ([]int, error) {
-	kinds, err := c.dictZstd("kind")
+	kinds, err := c.dictStringsFor("kind", rows)
 	if err != nil {
 		return nil, fmt.Errorf("read kind column: %w", err)
 	}
-	eventTypes, err := c.sparseStrings("event_type")
-	if err != nil {
-		return nil, fmt.Errorf("read event_type column: %w", err)
+	strs := map[string]colValues[string]{}
+	for _, col := range []string{"event_type", "method", "path", "handler"} {
+		if strs[col], err = c.sparseStringsFor(col, rows); err != nil {
+			return nil, fmt.Errorf("read %s column: %w", col, err)
+		}
 	}
-	durations, err := c.sparseInt64("duration_ms")
+	durations, err := c.sparseInt64For("duration_ms", rows)
 	if err != nil {
 		return nil, fmt.Errorf("read duration_ms column: %w", err)
 	}
-	methods, err := c.sparseStrings("method")
-	if err != nil {
-		return nil, fmt.Errorf("read method column: %w", err)
+	at := func(v colValues[string], k, row int) string {
+		s, _ := v.at(k, row)
+		return s
 	}
-	paths, err := c.sparseStrings("path")
-	if err != nil {
-		return nil, fmt.Errorf("read path column: %w", err)
-	}
-	handlers, err := c.sparseStrings("handler")
-	if err != nil {
-		return nil, fmt.Errorf("read handler column: %w", err)
-	}
-	at := func(v []string, row int) string {
-		if row < len(v) {
-			return v[row]
-		}
-		return ""
-	}
-	return keepRows(rows, func(row int) bool {
-		if strings.EqualFold(at(kinds, row), "request") || strings.EqualFold(at(eventTypes, row), "http.request") {
+	return keepRowsBy(rows, func(k, row int) bool {
+		if strings.EqualFold(at(kinds, k, row), "request") || strings.EqualFold(at(strs["event_type"], k, row), "http.request") {
 			return true
 		}
-		if row >= len(durations) || durations[row] == nil || *durations[row] <= 0 {
+		if d, _ := durations.at(k, row); d == nil || *d <= 0 {
 			return false
 		}
-		return at(methods, row) != "" || at(paths, row) != "" || at(handlers, row) != ""
+		return at(strs["method"], k, row) != "" || at(strs["path"], k, row) != "" || at(strs["handler"], k, row) != ""
 	}), nil
-}
-
-// keepRows filters rows in place — the slice is scratch owned by the scan.
-func keepRows(rows []int, keep func(row int) bool) []int {
-	out := rows[:0]
-	for _, row := range rows {
-		if keep(row) {
-			out = append(out, row)
-		}
-	}
-	return out
 }
 
 // containsFold is the case-insensitive substring test the Path filter uses.
@@ -224,37 +205,23 @@ func filterByColumn(c *chunkColumns, colName, value string, rows []int) ([]int, 
 		return rows, nil
 	}
 
-	colType := getColumnType(colName)
-	var values []string
-	var err error
-
-	switch colType {
-	case chunk.ColDictBitpack:
-		values, err = c.dictBitpack(colName)
-	case chunk.ColDictZstd:
-		values, err = c.dictZstd(colName)
+	switch getColumnType(colName) {
+	case chunk.ColDictBitpack, chunk.ColDictZstd:
 	default:
 		return rows, nil
 	}
+	values, err := c.dictStringsFor(colName, rows)
 	if err != nil {
 		return nil, fmt.Errorf("read column %s: %w", colName, err)
 	}
 
-	// For the env column, rows stored with an empty value predate multi-env
-	// enforcement and should match any env filter (see matchesParams comment).
-	// No other dict-encoded column has this semantics today.
-	legacyWildcard := colName == "env"
-
 	filtered := make([]int, 0, len(rows))
-	for _, row := range rows {
-		if row >= len(values) {
+	for k, row := range rows {
+		v, ok := values.at(k, row)
+		if !ok {
 			continue
 		}
-		if legacyWildcard && values[row] == "" {
-			filtered = append(filtered, row)
-			continue
-		}
-		if strings.EqualFold(values[row], value) {
+		if strings.EqualFold(v, value) {
 			filtered = append(filtered, row)
 		}
 	}
@@ -270,14 +237,14 @@ func filterBySparseColumn(c *chunkColumns, colName, value string, rows []int) ([
 		return nil, nil // column doesn't exist → no matches
 	}
 
-	values, err := c.sparseStrings(colName)
+	values, err := c.sparseStringsFor(colName, rows)
 	if err != nil {
 		return nil, fmt.Errorf("read sparse column %s: %w", colName, err)
 	}
 
 	filtered := make([]int, 0, len(rows))
-	for _, row := range rows {
-		if row < len(values) && strings.EqualFold(values[row], value) {
+	for k, row := range rows {
+		if v, ok := values.at(k, row); ok && strings.EqualFold(v, value) {
 			filtered = append(filtered, row)
 		}
 	}
@@ -290,7 +257,7 @@ func filterBySparseColumn(c *chunkColumns, colName, value string, rows []int) ([
 // filter answers a bounded question with out-of-range rows, and the caller
 // cannot tell that from a genuine result.
 func filterByTimeRange(c *chunkColumns, start, end *time.Time, rows []int) ([]int, error) {
-	tsValues, err := c.zstdInt64("ts")
+	tsValues, err := c.tsFor(rows)
 	if err != nil {
 		return nil, fmt.Errorf("read ts column for time filter: %w", err)
 	}
@@ -306,12 +273,9 @@ func filterByTimeRange(c *chunkColumns, start, end *time.Time, rows []int) ([]in
 	}
 
 	filtered := make([]int, 0, len(rows))
-	for _, row := range rows {
-		if row < len(tsValues) {
-			ts := tsValues[row]
-			if ts >= startMs && ts <= endMs {
-				filtered = append(filtered, row)
-			}
+	for k, row := range rows {
+		if ts, ok := tsValues.at(k, row); ok && ts >= startMs && ts <= endMs {
+			filtered = append(filtered, row)
 		}
 	}
 	return filtered, nil
@@ -332,12 +296,7 @@ func matchesParams(e *chunk.Entry, p SearchParams) bool {
 	if p.Level != "" && !strings.EqualFold(e.Level, p.Level) {
 		return false
 	}
-	// Legacy fallback: treat entries with env="" as matching any env filter.
-	// Rows ingested before multi-env enforcement don't carry a scope; the
-	// SQL backfill rewrites them in bulk, but chunks on disk aren't
-	// rewritten until the admin runs the rebuild-logs tool, so we leak
-	// them through for now to preserve visibility.
-	if p.Env != "" && e.Env != "" && !strings.EqualFold(e.Env, p.Env) {
+	if !envMatches(p.Env, e.Env) {
 		return false
 	}
 	if p.TraceID != "" && e.TraceID != p.TraceID {
