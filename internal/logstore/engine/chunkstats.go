@@ -54,8 +54,9 @@ const (
 	bloomMinBits      = 64
 	// blockBloomBitsPerValue and blockBloomHashes size each block's filter of
 	// a partitioned column. A chunk-level probe asks every block, so the
-	// per-block rate is set low enough (~0.05%) that a chunk of a dozen blocks
-	// still rules itself out about as often as a single ~1% filter would.
+	// per-block rate is set low (~0.05%): a full 50k-row chunk of 49 blocks
+	// then admits an absent ID ~2% of the time, against ~1% for the single
+	// filter it replaces, and an admitted chunk costs one small block decode.
 	blockBloomBitsPerValue = 16
 	blockBloomHashes       = 11
 	filterMagic            = "OTFL"
