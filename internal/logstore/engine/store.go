@@ -76,7 +76,7 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 		return nil, fmt.Errorf("init WAL writer: %w", err)
 	}
 
-	segments, err := newSegmentManager(dataDir, opts.SealChunkEntries)
+	segments, err := newSegmentManagerBlocks(dataDir, opts.SealChunkEntries, opts.blockRows)
 	if err != nil {
 		writer.Close()
 		return nil, fmt.Errorf("init segment manager: %w", err)
@@ -189,7 +189,7 @@ func (s *Store) sealPending(hour int64, path string) error {
 	var err error
 	switch {
 	case ls == nil:
-		meta, err = sealWAL(path, hour, s.opts.SealChunkEntries)
+		meta, err = sealWAL(path, hour, s.opts.SealChunkEntries, s.opts.blockRows)
 	case ls.walPath == path:
 		meta, err = s.sealLivePrefix(ls)
 	default:

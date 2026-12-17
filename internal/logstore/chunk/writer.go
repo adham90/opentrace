@@ -17,7 +17,20 @@ const (
 	// values over 65535 bytes and misframed the rest of the column. v2 uses the
 	// extended framing (enc.LenExtended). Only the string framing changed, so v1
 	// files are still readable — see readerLenFormat.
-	Version = 2
+	//
+	// v3 splits every column into blocks of BlockRows rows, each encoded on its
+	// own with the v2 column encoding, and records each block's extent in the
+	// directory. A block is independently decodable, so reading a few rows
+	// decompresses only the blocks that hold them instead of the whole column.
+	// The file is laid out block-major: block b of every column is stored
+	// together (a block group), so the rows of one block — a projected search
+	// hit — are one read rather than one per column.
+	Version = 3
+	// LegacyVersion is the single-frame-per-column format NewWriter writes.
+	LegacyVersion = 2
+	// DefaultBlockRows is the block size NewBlockWriter callers use unless
+	// they have a reason not to.
+	DefaultBlockRows = 1024
 	// MinReadableVersion is the oldest chunk version this build can read.
 	MinReadableVersion = 1
 	HeaderSize         = 64
@@ -32,6 +45,9 @@ const (
 	// indices are uint8 packed into at most 8 bits, so a wider dictionary cannot
 	// be represented (and BitsNeeded would panic in BitpackEncode).
 	maxBitpackDictEntries = 256
+
+	// headerBlockRowsOffset is where a v3 header stores its block size.
+	headerBlockRowsOffset = 24
 )
 
 // DirectoryEntry describes one column in the chunk footer.
@@ -42,6 +58,15 @@ type DirectoryEntry struct {
 	CompressedSize uint32
 	RawSize        uint32
 	NullCount      uint32
+	// Blocks holds the file extent of each of the column's blocks. A v1/v2
+	// column is a single block at [Offset, Offset+CompressedSize).
+	Blocks []BlockExtent
+}
+
+// BlockExtent is where one column block is stored in the file.
+type BlockExtent struct {
+	Offset uint64
+	Size   uint32
 }
 
 // Writer writes a columnar chunk file.
@@ -50,20 +75,37 @@ type Writer struct {
 	entries   []Entry
 	offset    uint64
 	directory []DirectoryEntry
+	// blockRows is the v3 block size; zero writes the legacy v2 format.
+	blockRows int
 }
 
-// NewWriter creates a chunk writer that will write to the given path.
-// Entries must be provided upfront (collected during seal pass 1).
+// NewWriter creates a chunk writer that writes the legacy single-frame (v2)
+// format to the given path. Entries must be provided upfront (collected during
+// seal pass 1).
 func NewWriter(path string, entries []Entry) (*Writer, error) {
+	return newWriter(path, entries, 0)
+}
+
+// NewBlockWriter creates a chunk writer for the block-granular (v3) format,
+// with every column split into blocks of blockRows rows.
+func NewBlockWriter(path string, entries []Entry, blockRows int) (*Writer, error) {
+	if blockRows < 1 {
+		return nil, fmt.Errorf("block rows must be positive, got %d", blockRows)
+	}
+	return newWriter(path, entries, blockRows)
+}
+
+func newWriter(path string, entries []Entry, blockRows int) (*Writer, error) {
 	f, err := os.Create(path)
 	if err != nil {
 		return nil, fmt.Errorf("create chunk: %w", err)
 	}
 
 	w := &Writer{
-		f:       f,
-		entries: entries,
-		offset:  HeaderSize, // skip header, write it at the end
+		f:         f,
+		entries:   entries,
+		offset:    HeaderSize, // skip header, write it at the end
+		blockRows: blockRows,
 	}
 
 	// Write placeholder header (will be overwritten at close)
@@ -75,10 +117,13 @@ func NewWriter(path string, entries []Entry) (*Writer, error) {
 	return w, nil
 }
 
-// WriteAllColumns encodes and writes all 32 columns.
+// WriteAllColumns encodes and writes every column of the schema.
 func (w *Writer) WriteAllColumns() error {
+	if w.blockRows > 0 {
+		return w.writeBlockGroups()
+	}
 	for _, col := range Schema {
-		data, nullCount, err := w.encodeColumn(col)
+		data, nullCount, err := encodeColumn(col, w.entries)
 		if err != nil {
 			return fmt.Errorf("encode column %s: %w", col.Name, err)
 		}
@@ -100,11 +145,46 @@ func (w *Writer) WriteAllColumns() error {
 	return nil
 }
 
+// writeBlockGroups writes the v3 layout: for each block of rows, that block
+// of every column in schema order.
+func (w *Writer) writeBlockGroups() error {
+	w.directory = make([]DirectoryEntry, len(Schema))
+	for i, col := range Schema {
+		w.directory[i] = DirectoryEntry{Name: col.Name, Type: col.Type, Offset: w.offset}
+	}
+	for lo := 0; lo < len(w.entries); lo += w.blockRows {
+		rows := w.entries[lo:min(lo+w.blockRows, len(w.entries))]
+		for i, col := range Schema {
+			data, nulls, err := encodeColumn(col, rows)
+			if err != nil {
+				return fmt.Errorf("encode column %s: %w", col.Name, err)
+			}
+			n, err := w.f.Write(data)
+			if err != nil {
+				return fmt.Errorf("write column %s: %w", col.Name, err)
+			}
+			d := &w.directory[i]
+			if len(d.Blocks) == 0 {
+				d.Offset = w.offset
+			}
+			d.Blocks = append(d.Blocks, BlockExtent{Offset: w.offset, Size: uint32(n)})
+			d.CompressedSize += uint32(n)
+			d.NullCount += uint32(nulls)
+			w.offset += uint64(n)
+		}
+	}
+	return nil
+}
+
 // Close writes the directory footer and header, then closes the file.
 func (w *Writer) Close() error {
 	// Write directory at current offset
 	dirOffset := w.offset
-	dirData := marshalDirectory(w.directory)
+	version := LegacyVersion
+	if w.blockRows > 0 {
+		version = Version
+	}
+	dirData := marshalDirectory(w.directory, version)
 	if _, err := w.f.Write(dirData); err != nil {
 		w.f.Close()
 		return fmt.Errorf("write directory: %w", err)
@@ -113,10 +193,11 @@ func (w *Writer) Close() error {
 	// Write header at beginning of file
 	header := make([]byte, HeaderSize)
 	copy(header[0:4], Magic)
-	binary.LittleEndian.PutUint16(header[4:], Version)
+	binary.LittleEndian.PutUint16(header[4:], uint16(version))
 	binary.LittleEndian.PutUint32(header[8:], uint32(len(w.entries)))
 	binary.LittleEndian.PutUint16(header[12:], uint16(len(w.directory)))
 	binary.LittleEndian.PutUint64(header[16:], dirOffset)
+	binary.LittleEndian.PutUint32(header[headerBlockRowsOffset:], uint32(w.blockRows))
 
 	if _, err := w.f.WriteAt(header, 0); err != nil {
 		w.f.Close()
@@ -135,20 +216,20 @@ func (w *Writer) Close() error {
 
 // encodeColumn encodes a single column from the entry slice.
 // Returns encoded bytes and null count.
-func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
-	n := len(w.entries)
+func encodeColumn(col ColumnDef, entries []Entry) ([]byte, int, error) {
+	n := len(entries)
 
 	switch col.Type {
 	case ColDeltaVarint:
-		values := w.extractInt64(col.Name)
+		values := extractInt64(entries, col.Name)
 		return enc.DeltaEncode(values), 0, nil
 
 	case ColZstdInt64:
-		values := w.extractInt64(col.Name)
+		values := extractInt64(entries, col.Name)
 		return enc.ZstdBlockEncodeInt64(values), 0, nil
 
 	case ColDictBitpack:
-		values := w.extractString(col.Name)
+		values := extractString(entries, col.Name)
 		// Indices are packed into at most 8 bits, so the dictionary must stay
 		// within maxBitpackDictEntries; values beyond it fold onto index 0.
 		d := enc.DictEncodeLimit(values, maxBitpackDictEntries)
@@ -167,16 +248,16 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 		return result, 0, nil
 
 	case ColDictZstd:
-		values := w.extractString(col.Name)
+		values := extractString(entries, col.Name)
 		d := enc.DictEncode(values)
 		return enc.DictMarshal(d), 0, nil
 
 	case ColZstdBlock:
-		values := w.extractString(col.Name)
+		values := extractString(entries, col.Name)
 		return enc.ZstdBlockEncodeStrings(values), 0, nil
 
 	case ColSparseString:
-		values := w.extractString(col.Name)
+		values := extractString(entries, col.Name)
 		nullCount := 0
 		for _, v := range values {
 			if v == "" {
@@ -186,7 +267,7 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 		return enc.SparseStrings(values), nullCount, nil
 
 	case ColSparseInt64:
-		values := w.extractOptionalInt64(col.Name)
+		values := extractOptionalInt64(entries, col.Name)
 		nullCount := 0
 		for _, v := range values {
 			if v == nil {
@@ -196,7 +277,7 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 		return enc.SparseInt64(values), nullCount, nil
 
 	case ColSparseBool:
-		values := w.extractOptionalBool(col.Name)
+		values := extractOptionalBool(entries, col.Name)
 		nullCount := 0
 		for _, v := range values {
 			if v == nil {
@@ -207,7 +288,7 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 
 	case ColSparseBytes:
 		values := make([][]byte, n)
-		for i, e := range w.entries {
+		for i, e := range entries {
 			if len(e.Body) > 0 {
 				values[i] = []byte(e.Body)
 			}
@@ -221,7 +302,7 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 		return enc.SparseBytes(values), nullCount, nil
 
 	case ColSparseDictZstd:
-		values := w.extractString(col.Name)
+		values := extractString(entries, col.Name)
 		// Sparse dict: treat empty strings as null, dictionary-encode non-null values
 		// Use SparseStrings for simplicity (dict optimization can be added later)
 		nullCount := 0
@@ -238,9 +319,9 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 }
 
 // extractInt64 extracts a non-nullable int64 column.
-func (w *Writer) extractInt64(name string) []int64 {
-	values := make([]int64, len(w.entries))
-	for i, e := range w.entries {
+func extractInt64(entries []Entry, name string) []int64 {
+	values := make([]int64, len(entries))
+	for i, e := range entries {
 		switch name {
 		case "id":
 			values[i] = e.ID
@@ -254,9 +335,9 @@ func (w *Writer) extractInt64(name string) []int64 {
 }
 
 // extractString extracts a string column (empty string = null for sparse).
-func (w *Writer) extractString(name string) []string {
-	values := make([]string, len(w.entries))
-	for i, e := range w.entries {
+func extractString(entries []Entry, name string) []string {
+	values := make([]string, len(entries))
+	for i, e := range entries {
 		switch name {
 		case "level":
 			values[i] = e.Level
@@ -321,9 +402,9 @@ func (w *Writer) extractString(name string) []string {
 
 // extractOptionalInt64 extracts a nullable int64 column.
 // Zero values are treated as null for sparse columns.
-func (w *Writer) extractOptionalInt64(name string) []*int64 {
-	values := make([]*int64, len(w.entries))
-	for i, e := range w.entries {
+func extractOptionalInt64(entries []Entry, name string) []*int64 {
+	values := make([]*int64, len(entries))
+	for i, e := range entries {
 		var v int64
 		var present bool
 		switch name {
@@ -367,9 +448,9 @@ func (w *Writer) extractOptionalInt64(name string) []*int64 {
 }
 
 // extractOptionalBool extracts a nullable bool column.
-func (w *Writer) extractOptionalBool(name string) []*bool {
-	values := make([]*bool, len(w.entries))
-	for i, e := range w.entries {
+func extractOptionalBool(entries []Entry, name string) []*bool {
+	values := make([]*bool, len(entries))
+	for i, e := range entries {
 		switch name {
 		case "n_plus_one":
 			values[i] = e.NPlusOne
@@ -390,7 +471,8 @@ func serializeDictOnly(dict []string) []byte {
 
 // marshalDirectory serializes the column directory.
 // Format: [2 bytes entry_count] [entries: 1-byte name_len + name + 1-byte type + 8-byte offset + 4-byte compressed_size + 4-byte null_count]
-func marshalDirectory(entries []DirectoryEntry) []byte {
+// v3 entries continue with [4-byte block_count][block_count × (8-byte offset + 4-byte size)].
+func marshalDirectory(entries []DirectoryEntry, version int) []byte {
 	buf := binary.LittleEndian.AppendUint16(nil, uint16(len(entries)))
 	for _, e := range entries {
 		buf = append(buf, byte(len(e.Name)))
@@ -399,6 +481,13 @@ func marshalDirectory(entries []DirectoryEntry) []byte {
 		buf = binary.LittleEndian.AppendUint64(buf, e.Offset)
 		buf = binary.LittleEndian.AppendUint32(buf, e.CompressedSize)
 		buf = binary.LittleEndian.AppendUint32(buf, e.NullCount)
+		if version >= Version {
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(e.Blocks)))
+			for _, b := range e.Blocks {
+				buf = binary.LittleEndian.AppendUint64(buf, b.Offset)
+				buf = binary.LittleEndian.AppendUint32(buf, b.Size)
+			}
+		}
 	}
 	return buf
 }

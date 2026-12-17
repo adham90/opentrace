@@ -18,6 +18,12 @@ func skewedStore(t *testing.T, hours, perHour int) (*Store, []chunk.Entry, time.
 	t.Helper()
 	opts := DefaultOptions()
 	opts.SealChunkEntries = 512
+	return skewedStoreOpts(t, opts, hours, perHour)
+}
+
+// skewedStoreOpts is skewedStore with explicit store options.
+func skewedStoreOpts(t *testing.T, opts Options, hours, perHour int) (*Store, []chunk.Entry, time.Time) {
+	t.Helper()
 	s, base := newClockedStoreOpts(t, opts)
 	rng := rand.New(rand.NewSource(42))
 	var truth []chunk.Entry
@@ -31,13 +37,14 @@ func skewedStore(t *testing.T, hours, perHour int) (*Store, []chunk.Entry, time.
 				skew = time.Duration(rng.Intn(3600)) * time.Second
 			}
 			batch[i] = chunk.Entry{
-				Ts:      hourStart.Add(skew).UnixMilli(),
-				Level:   []string{"info", "info", "warn", "error"}[rng.Intn(4)],
-				Service: []string{"api", "web", "worker"}[rng.Intn(3)],
-				Env:     []string{"production", "staging", ""}[rng.Intn(3)],
-				Message: fmt.Sprintf("row %d of hour %d %s", i, h, []string{"alpha", "beta", "gamma"}[i%3]),
-				TraceID: fmt.Sprintf("trace-%d-%d", h, i/3),
-				UserID:  fmt.Sprintf("user-%d", rng.Intn(50)),
+				Ts:        hourStart.Add(skew).UnixMilli(),
+				Level:     []string{"info", "info", "warn", "error"}[rng.Intn(4)],
+				Service:   []string{"api", "web", "worker"}[rng.Intn(3)],
+				Env:       []string{"production", "staging", ""}[rng.Intn(3)],
+				Message:   fmt.Sprintf("row %d of hour %d %s", i, h, []string{"alpha", "beta", "gamma"}[i%3]),
+				TraceID:   fmt.Sprintf("trace-%d-%d", h, i/3),
+				RequestID: fmt.Sprintf("req-%d-%d", h, i),
+				UserID:    fmt.Sprintf("user-%d", rng.Intn(50)),
 			}
 		}
 		written, err := s.Ingest(batch)

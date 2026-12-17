@@ -260,7 +260,14 @@ func getBit(bitmap []byte, i int) bool {
 }
 
 // marshalSparse packages sparse data: [4 bytes nonNullCount] [4 bytes bitmapSize] [bitmap] [values]
+// An all-null column stores neither bitmap nor values: a missing bitmap bit
+// reads as null, and readers skip the values when nonNullCount is zero. Most
+// columns of most rows are null, so this was most of a typical chunk's
+// footprint — an uncompressed bitmap of zeros per column.
 func marshalSparse(nonNullCount int, bitmap, values []byte) []byte {
+	if nonNullCount == 0 {
+		bitmap, values = nil, nil
+	}
 	result := make([]byte, 0, 8+len(bitmap)+len(values))
 	result = binary.LittleEndian.AppendUint32(result, uint32(nonNullCount))
 	result = binary.LittleEndian.AppendUint32(result, uint32(len(bitmap)))

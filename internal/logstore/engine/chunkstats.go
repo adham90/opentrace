@@ -33,6 +33,12 @@ import (
 //     (messageTermsFilter), so a rare-term search skips the chunks that cannot
 //     hold every query term without opening their inverted index.
 //
+// The ID columns (chunkBlockBloomColumns) get their filter partitioned by
+// column block: one small Bloom filter per block of the chunk file. A chunk
+// may hold a value when any block may, and an ID lookup that gets past that
+// decodes only the blocks whose filter admits the value — one block of each
+// column instead of the whole chunk.
+//
 // Everything is additive: segments sealed before it simply have none of it and
 // are scanned as before. Every check answers "may match" whenever the
 // metadata is absent or unreadable, so a missing or stale sidecar can only cost
@@ -46,10 +52,21 @@ const (
 	bloomBitsPerValue = 10
 	bloomHashes       = 7
 	bloomMinBits      = 64
-	filterMagic       = "OTFL"
-	filterVersion     = 1
+	// blockBloomBitsPerValue and blockBloomHashes size each block's filter of
+	// a partitioned column. A chunk-level probe asks every block, so the
+	// per-block rate is set low (~0.05%): a full 50k-row chunk of 49 blocks
+	// then admits an absent ID ~2% of the time, against ~1% for the single
+	// filter it replaces, and an admitted chunk costs one small block decode.
+	blockBloomBitsPerValue = 16
+	blockBloomHashes       = 11
+	filterMagic            = "OTFL"
+	filterVersion          = 2
+	filterKindWhole        = 0
+	filterKindBlocks       = 1
 	// filterCacheColumn keys a chunk's parsed sidecar in the column cache.
 	filterCacheColumn = "\x00filters"
+	// layoutCacheColumn keys a chunk file's parsed directory there.
+	layoutCacheColumn = "\x00layout"
 )
 
 // chunkValueSetColumns are matched case-insensitively by the column filters.
@@ -57,6 +74,10 @@ var chunkValueSetColumns = []string{"level", "service", "env", "event_type", "er
 
 // chunkBloomColumns are the high-cardinality exact-match filter columns.
 var chunkBloomColumns = []string{"trace_id", "request_id", "user_id", "error_fingerprint"}
+
+// chunkBlockBloomColumns are the chunkBloomColumns whose filter is partitioned
+// by column block: near-unique IDs, looked up to find one or a few rows.
+var chunkBlockBloomColumns = map[string]bool{"trace_id": true, "request_id": true}
 
 // messageTermsFilter names the sidecar filter over a chunk's indexed message
 // terms. It is not a column, so it never collides with chunkBloomColumns.
@@ -72,8 +93,9 @@ func entryFilterValue(e *chunk.Entry, col string) string {
 }
 
 // chunkStats computes the skip metadata for one chunk's rows and returns the
-// Bloom filters to write to its sidecar.
-func chunkStats(entries []chunk.Entry, cm *ChunkMeta) map[string]*bloomFilter {
+// Bloom filters to write to its sidecar. blockRows is the chunk file's column
+// block size, which partitioned filters follow.
+func chunkStats(entries []chunk.Entry, cm *ChunkMeta, blockRows int) map[string]*bloomFilter {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -94,7 +116,13 @@ func chunkStats(entries []chunk.Entry, cm *ChunkMeta) map[string]*bloomFilter {
 
 	filters := make(map[string]*bloomFilter)
 	for _, col := range chunkBloomColumns {
-		if f := chunkBloom(entries, col); f != nil {
+		var f *bloomFilter
+		if chunkBlockBloomColumns[col] {
+			f = chunkBlockBloom(entries, col, blockRows)
+		} else {
+			f = chunkBloom(entries, col)
+		}
+		if f != nil {
 			filters[col] = f
 			cm.Filters = append(cm.Filters, col)
 		}
@@ -173,6 +201,42 @@ func chunkBloom(entries []chunk.Entry, col string) *bloomFilter {
 	return f
 }
 
+// chunkBlockBloom builds col's filter partitioned into one filter per block
+// of blockRows rows, under the same ASCII rule as chunkBloom.
+func chunkBlockBloom(entries []chunk.Entry, col string, blockRows int) *bloomFilter {
+	if blockRows < 1 {
+		return chunkBloom(entries, col)
+	}
+	part := &bloomFilter{blockRows: blockRows}
+	found := false
+	for lo := 0; lo < len(entries); lo += blockRows {
+		hashes := make(map[uint64]struct{})
+		for i := lo; i < min(lo+blockRows, len(entries)); i++ {
+			v := entryFilterValue(&entries[i], col)
+			if v == "" {
+				continue
+			}
+			if !isASCII(v) {
+				return nil
+			}
+			hashes[bloomHash(v)] = struct{}{}
+		}
+		var f *bloomFilter
+		if len(hashes) > 0 {
+			found = true
+			f = newSizedBloomFilter(len(hashes), blockBloomBitsPerValue, blockBloomHashes)
+			for h := range hashes {
+				f.addHash(h)
+			}
+		}
+		part.blocks = append(part.blocks, f)
+	}
+	if !found {
+		return nil
+	}
+	return part
+}
+
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= 0x80 {
@@ -183,23 +247,45 @@ func isASCII(s string) bool {
 }
 
 // bloomFilter is a standard Bloom filter with Kirsch–Mitzenmacher double
-// hashing over a 64-bit FNV-1a of the lowercased value.
+// hashing over a mixed 64-bit FNV-1a of the lowercased value — or, when blocks is
+// set, a partitioned filter: one such filter per blockRows rows of the chunk,
+// nil for a block holding no value.
 type bloomFilter struct {
 	k     uint8
 	nbits uint32
 	words []uint64
+
+	blockRows int
+	blocks    []*bloomFilter
 }
 
 func newBloomFilter(n int) *bloomFilter {
-	nbits := max(n*bloomBitsPerValue, bloomMinBits)
+	return newSizedBloomFilter(n, bloomBitsPerValue, bloomHashes)
+}
+
+func newSizedBloomFilter(n, bitsPerValue int, k uint8) *bloomFilter {
+	nbits := max(n*bitsPerValue, bloomMinBits)
 	nbits = (nbits + 63) / 64 * 64
-	return &bloomFilter{k: bloomHashes, nbits: uint32(nbits), words: make([]uint64, nbits/64)}
+	return &bloomFilter{k: k, nbits: uint32(nbits), words: make([]uint64, nbits/64)}
 }
 
 func bloomHash(v string) uint64 {
 	h := fnv.New64a()
 	h.Write([]byte(strings.ToLower(v)))
-	return h.Sum64()
+	return mix64(h.Sum64())
+}
+
+// mix64 is the MurmurHash3 finalizer. FNV-1a leaves the low bits of values
+// that share a prefix and differ in their last bytes — sequential IDs —
+// nearly identical, and a small per-block filter keeps only the low bits of
+// each probe, so without it those IDs all landed on the same few bits.
+func mix64(h uint64) uint64 {
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
+	return h
 }
 
 func (f *bloomFilter) addHash(h uint64) {
@@ -216,6 +302,34 @@ func (f *bloomFilter) mayContain(v string) bool {
 		return true
 	}
 	h := bloomHash(v)
+	if f.blocks != nil {
+		for _, b := range f.blocks {
+			if b != nil && b.mayContainHash(h) {
+				return true
+			}
+		}
+		return false
+	}
+	return f.mayContainHash(h)
+}
+
+// blocksFor returns the blocks of a partitioned filter that may hold v, and
+// false when f is not partitioned or cannot rule anything out for v.
+func (f *bloomFilter) blocksFor(v string) ([]int, bool) {
+	if f.blocks == nil || !isASCII(v) {
+		return nil, false
+	}
+	h := bloomHash(v)
+	var out []int
+	for i, b := range f.blocks {
+		if b != nil && b.mayContainHash(h) {
+			out = append(out, i)
+		}
+	}
+	return out, true
+}
+
+func (f *bloomFilter) mayContainHash(h uint64) bool {
 	h1, h2 := uint32(h), uint32(h>>32)|1
 	for i := uint32(0); i < uint32(f.k); i++ {
 		bit := (h1 + i*h2) % f.nbits
@@ -232,8 +346,11 @@ func chunkFilterPath(segDir string, index int) string {
 }
 
 // marshalFilters encodes a sidecar:
-// [magic][u16 version][u16 count] then per filter
-// [u8 name len][name][u8 k][u32 nbits][u32 words][words × u64].
+// [magic][u16 version][u16 count] then per filter [u8 name len][name][u8 kind]
+// and, for a whole-chunk filter, one filter body
+// [u8 k][u32 nbits][u32 words][words × u64]; for a partitioned one,
+// [u32 block rows][u32 blocks] and a body per block (nbits 0 for an empty
+// block).
 func marshalFilters(filters map[string]*bloomFilter, order []string) []byte {
 	buf := []byte(filterMagic)
 	buf = binary.LittleEndian.AppendUint16(buf, filterVersion)
@@ -242,14 +359,54 @@ func marshalFilters(filters map[string]*bloomFilter, order []string) []byte {
 		f := filters[name]
 		buf = append(buf, byte(len(name)))
 		buf = append(buf, name...)
-		buf = append(buf, f.k)
-		buf = binary.LittleEndian.AppendUint32(buf, f.nbits)
-		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(f.words)))
-		for _, w := range f.words {
-			buf = binary.LittleEndian.AppendUint64(buf, w)
+		if f.blocks == nil {
+			buf = append(buf, filterKindWhole)
+			buf = appendFilterBody(buf, f)
+			continue
+		}
+		buf = append(buf, filterKindBlocks)
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(f.blockRows))
+		buf = binary.LittleEndian.AppendUint32(buf, uint32(len(f.blocks)))
+		for _, b := range f.blocks {
+			if b == nil {
+				b = &bloomFilter{}
+			}
+			buf = appendFilterBody(buf, b)
 		}
 	}
 	return buf
+}
+
+func appendFilterBody(buf []byte, f *bloomFilter) []byte {
+	buf = append(buf, f.k)
+	buf = binary.LittleEndian.AppendUint32(buf, f.nbits)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(f.words)))
+	for _, w := range f.words {
+		buf = binary.LittleEndian.AppendUint64(buf, w)
+	}
+	return buf
+}
+
+// parseFilterBody reads one filter body at off. An empty body (a block with
+// no values) is returned as nil when allowEmpty is set.
+func parseFilterBody(data []byte, off int, name string, allowEmpty bool) (*bloomFilter, int, error) {
+	if off+9 > len(data) {
+		return nil, off, fmt.Errorf("filter sidecar: truncated filter %q", name)
+	}
+	f := &bloomFilter{k: data[off], nbits: binary.LittleEndian.Uint32(data[off+1:])}
+	words := int(binary.LittleEndian.Uint32(data[off+5:]))
+	off += 9
+	if allowEmpty && f.k == 0 && f.nbits == 0 && words == 0 {
+		return nil, off, nil
+	}
+	if f.k == 0 || f.nbits == 0 || uint64(words)*64 != uint64(f.nbits) || off+words*8 > len(data) {
+		return nil, off, fmt.Errorf("filter sidecar: corrupt filter %q", name)
+	}
+	f.words = make([]uint64, words)
+	for i := range f.words {
+		f.words[i] = binary.LittleEndian.Uint64(data[off+i*8:])
+	}
+	return f, off + words*8, nil
 }
 
 func unmarshalFilters(data []byte) (map[string]*bloomFilter, error) {
@@ -268,25 +425,50 @@ func unmarshalFilters(data []byte) (map[string]*bloomFilter, error) {
 		}
 		n := int(data[off])
 		off++
-		if off+n+9 > len(data) {
+		if off+n+1 > len(data) {
 			return nil, fmt.Errorf("filter sidecar: truncated entry")
 		}
 		name := string(data[off : off+n])
-		off += n
-		f := &bloomFilter{k: data[off], nbits: binary.LittleEndian.Uint32(data[off+1:])}
-		words := int(binary.LittleEndian.Uint32(data[off+5:]))
-		off += 9
-		if f.k == 0 || f.nbits == 0 || uint64(words)*64 != uint64(f.nbits) || off+words*8 > len(data) {
-			return nil, fmt.Errorf("filter sidecar: corrupt filter %q", name)
+		kind := data[off+n]
+		off += n + 1
+		var f *bloomFilter
+		var err error
+		switch kind {
+		case filterKindWhole:
+			f, off, err = parseFilterBody(data, off, name, false)
+		case filterKindBlocks:
+			f, off, err = parseBlockFilters(data, off, name)
+		default:
+			err = fmt.Errorf("filter sidecar: unknown filter kind %d for %q", kind, name)
 		}
-		f.words = make([]uint64, words)
-		for i := range f.words {
-			f.words[i] = binary.LittleEndian.Uint64(data[off+i*8:])
+		if err != nil {
+			return nil, err
 		}
-		off += words * 8
 		out[name] = f
 	}
 	return out, nil
+}
+
+// parseBlockFilters reads a partitioned filter's block size and per-block
+// bodies.
+func parseBlockFilters(data []byte, off int, name string) (*bloomFilter, int, error) {
+	if off+8 > len(data) {
+		return nil, off, fmt.Errorf("filter sidecar: truncated filter %q", name)
+	}
+	blockRows := int(binary.LittleEndian.Uint32(data[off:]))
+	nblocks := int(binary.LittleEndian.Uint32(data[off+4:]))
+	off += 8
+	if blockRows < 1 || nblocks < 1 || nblocks > (len(data)-off)/9 {
+		return nil, off, fmt.Errorf("filter sidecar: corrupt filter %q", name)
+	}
+	f := &bloomFilter{blockRows: blockRows, blocks: make([]*bloomFilter, nblocks)}
+	for i := range f.blocks {
+		var err error
+		if f.blocks[i], off, err = parseFilterBody(data, off, name, true); err != nil {
+			return nil, off, err
+		}
+	}
+	return f, off, nil
 }
 
 // writeChunkFilters writes a chunk's sidecar durably, before meta.json names it.
