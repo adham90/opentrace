@@ -31,6 +31,8 @@ import (
 //	OPENTRACE_SEARCH_BENCH_ITERS=20
 //	OPENTRACE_SEARCH_BENCH_LIVE_SEAL=10m progressive live sealing, as the server
 //	                                    default; "off" leaves the live hour in the WAL
+//	OPENTRACE_SEARCH_BENCH_LIVE_TAIL=0  live rows ingested after the sealer caught up, left
+//	                                    in the WAL (the worst steady state is LiveSealEntries-1)
 //	OPENTRACE_SEARCH_BENCH_OUT=path     also write the results as JSON
 const (
 	searchBenchEnv       = "OPENTRACE_SEARCH_BENCH"
@@ -192,15 +194,16 @@ func buildSearchBenchSegments(tb testing.TB, dataDir string, cfg searchBenchConf
 }
 
 // ingestSearchBenchLive fills the live hour through the normal ingest path,
-// with event times spread over the hour so far.
-func ingestSearchBenchLive(tb testing.TB, s *Store, liveHour int64, n int) {
+// with event times spread over the hour so far. It writes rows [from, to) of
+// an n-row hour, so the hour can be filled in steps.
+func ingestSearchBenchLive(tb testing.TB, s *Store, liveHour int64, n, from, to int) {
 	tb.Helper()
 	const batch = 1000
 	now := time.Now().UTC().UnixMilli()
 	start := max(liveHour*3600_000, now-3600_000)
-	for i := 0; i < n; i += batch {
+	for i := from; i < to; i += batch {
 		entries := make([]chunk.Entry, 0, batch)
-		for j := i; j < min(i+batch, n); j++ {
+		for j := i; j < min(i+batch, to); j++ {
 			e := searchBenchEntry(liveHour, j, n, j)
 			e.ID, e.ReceivedAt = 0, 0
 			e.Ts = start + int64(j)*(now-start)/int64(n)
@@ -315,10 +318,14 @@ func TestSearchLatencyReport(t *testing.T) {
 	t0 := time.Now()
 	hours := buildSearchBenchSegments(t, dataDir, cfg, liveHour)
 	s := openSearchBenchStore(t, dataDir, searchBenchLiveSeal(t))
-	ingestSearchBenchLive(t, s, s.writer.SegmentHour(), cfg.rows)
+	tail := min(searchBenchEnvInt(searchBenchEnv+"_LIVE_TAIL", 0), cfg.rows)
+	ingestSearchBenchLive(t, s, s.writer.SegmentHour(), cfg.rows, 0, cfg.rows-tail)
 	if s.opts.LiveSealInterval > 0 {
 		waitLiveSealCaughtUp(t, s)
 	}
+	ingestSearchBenchLive(t, s, s.writer.SegmentHour(), cfg.rows, cfg.rows-tail, cfg.rows)
+	s.sealMu.Lock() // a seal the tail kicked off finishes before timing starts
+	s.sealMu.Unlock()
 	t.Logf("built %d sealed hours + %d live rows (%d unchunked) in %s",
 		len(hours), cfg.rows, s.unchunkedRows(), time.Since(t0).Round(time.Second))
 
