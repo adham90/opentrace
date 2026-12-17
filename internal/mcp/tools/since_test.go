@@ -145,24 +145,6 @@ func TestGetSinceParam(t *testing.T) {
 		}
 	})
 
-	t.Run("has time_range key for backward compat", func(t *testing.T) {
-		args := map[string]any{"time_range": "2h"}
-		got := GetSinceParam(args, defaultDur)
-		expected := now.Add(-2 * time.Hour)
-		if diff := expected.Sub(got).Abs(); diff > 2*time.Second {
-			t.Errorf("expected ~%v, got %v (diff %v)", expected, got, diff)
-		}
-	})
-
-	t.Run("has timeframe key", func(t *testing.T) {
-		args := map[string]any{"timeframe": "3h"}
-		got := GetSinceParam(args, defaultDur)
-		expected := now.Add(-3 * time.Hour)
-		if diff := expected.Sub(got).Abs(); diff > 2*time.Second {
-			t.Errorf("expected ~%v, got %v (diff %v)", expected, got, diff)
-		}
-	})
-
 	t.Run("no key uses default duration", func(t *testing.T) {
 		args := map[string]any{"other": "value"}
 		got := GetSinceParam(args, defaultDur)
@@ -181,10 +163,10 @@ func TestGetSinceParam(t *testing.T) {
 		}
 	})
 
-	t.Run("since takes priority over time_range", func(t *testing.T) {
-		args := map[string]any{"since": "15m", "time_range": "2h"}
+	t.Run("other names are not a window", func(t *testing.T) {
+		args := map[string]any{"time_range": "2h", "timeframe": "3h"}
 		got := GetSinceParam(args, defaultDur)
-		expected := now.Add(-15 * time.Minute)
+		expected := now.Add(-defaultDur)
 		if diff := expected.Sub(got).Abs(); diff > 2*time.Second {
 			t.Errorf("expected ~%v, got %v (diff %v)", expected, got, diff)
 		}

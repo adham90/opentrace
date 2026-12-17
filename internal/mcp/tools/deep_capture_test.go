@@ -333,14 +333,14 @@ func TestDeepCapture_RecentEmails(t *testing.T) {
 	seedCaptureLog(t, deps, "production", sampleBody())
 
 	out := decodeDeepCapture(t, callDeepCapture(t, deps, map[string]any{
-		"action": "email_captures", "last": "24h",
+		"action": "email_captures", "since": "24h",
 	}))
 	if got := len(out["emails"].([]any)); got != 1 {
 		t.Fatalf("want 1 email, got %d", got)
 	}
 
 	if !callDeepCapture(t, deps, map[string]any{"action": "email_captures"}).IsError {
-		t.Error("email_captures must require log_id or last")
+		t.Error("email_captures must require log_id or since")
 	}
 }
 

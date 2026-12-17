@@ -20,9 +20,7 @@ func HandleDiagnose(ctx context.Context, d OverviewDeps, args map[string]any) (*
 	}
 
 	// Read the window through the shared helper so "since" works here like it
-	// does everywhere else. Reading "timeframe" directly meant a caller passing
-	// since=24h silently got a 1h report — the answer looked precise and
-	// covered the wrong day.
+	// does everywhere else.
 	now := time.Now().UTC()
 	since, windowGiven := OptionalSinceParam(args)
 	if !windowGiven {

@@ -17,10 +17,6 @@ import (
 // reading the wrong window's numbers.
 const DeployWindowToken = "last_deploy"
 
-// windowArgKeys are the argument names that carry a time window, in the same
-// priority order tools.OptionalSinceParam reads them.
-var windowArgKeys = []string{"since", "time_range", "timeframe"}
-
 // wrapWithDeployWindow resolves DeployWindowToken into a concrete RFC3339
 // timestamp before the tool handler runs.
 //
@@ -33,14 +29,7 @@ func wrapWithDeployWindow(deps Deps, handler ToolHandlerFunc) ToolHandlerFunc {
 	return func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := GetArguments(request)
 
-		key := ""
-		for _, k := range windowArgKeys {
-			if v, ok := args[k].(string); ok && v == DeployWindowToken {
-				key = k
-				break
-			}
-		}
-		if key == "" {
+		if v, _ := args["since"].(string); v != DeployWindowToken {
 			return handler(ctx, request)
 		}
 
@@ -62,7 +51,7 @@ func wrapWithDeployWindow(deps Deps, handler ToolHandlerFunc) ToolHandlerFunc {
 					"Use an explicit window like 24h instead.", DeployWindowToken)), nil
 		}
 
-		args[key] = d.FirstSeenAt.UTC().Format(time.RFC3339)
+		args["since"] = d.FirstSeenAt.UTC().Format(time.RFC3339)
 		patched, err := json.Marshal(args)
 		if err != nil {
 			return NewToolResultError("rewriting time window failed"), nil

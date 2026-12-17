@@ -140,9 +140,9 @@ func HandleWatchStatus(ctx context.Context, d WatchesDeps, args map[string]any) 
 func HandleWatchCreate(ctx context.Context, d WatchesDeps, args map[string]any) (*CallToolResult, error) {
 	params := store.CreateWatchParams{}
 
-	// The agent passes conditions as a JSON condition tree.
-	// If the agent passes the old flat metric/operator/threshold fields instead,
-	// convert them into a threshold condition internally.
+	// The agent passes conditions as a JSON condition tree, or the documented
+	// simple form (metric/operator/threshold), which becomes one threshold
+	// condition.
 	if conditions, ok := args["conditions"]; ok && conditions != nil {
 		raw, err := json.Marshal(conditions)
 		if err != nil {
@@ -150,7 +150,6 @@ func HandleWatchCreate(ctx context.Context, d WatchesDeps, args map[string]any) 
 		}
 		params.ConditionsJSON = raw
 	} else if metric := ArgString(args, "metric"); metric != "" {
-		// Legacy flat field compatibility: convert to a threshold condition.
 		cond := map[string]any{
 			"type":   "threshold",
 			"metric": metric,

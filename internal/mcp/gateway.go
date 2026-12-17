@@ -219,9 +219,6 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 		}
 
 		innerReq := MakeCallToolRequest(toolName, params)
-		// Carry the caller's session through to the inner handler so activity
-		// logging can attribute the call to a real session, not a placeholder.
-		innerReq.Session = request.Session
 
 		result, err := handler(ctx, innerReq)
 		if err != nil {
@@ -230,13 +227,7 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 
 		// Post-processing: quiet mode and detail level.
 		quiet, _ := args["quiet"].(bool)
-		if !quiet {
-			// Also check inside params for backward compat.
-			quiet, _ = params["quiet"].(bool)
-		}
-		detail := requestedDetail(args)
-
-		return g.postProcess(result, quiet, detail), nil
+		return g.postProcess(result, quiet, requestedDetail(args)), nil
 	}
 }
 
@@ -247,14 +238,9 @@ const (
 	detailFull    = "full"
 )
 
-// requestedDetail reads the detail level from the top-level arguments or, for
-// older callers, from inside params.
+// requestedDetail reads the detail level from the top-level arguments.
 func requestedDetail(args map[string]any) string {
-	if d, _ := args["detail"].(string); d != "" {
-		return d
-	}
-	params, _ := args["params"].(map[string]any)
-	d, _ := params["detail"].(string)
+	d, _ := args["detail"].(string)
 	return d
 }
 

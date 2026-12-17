@@ -288,23 +288,23 @@ func TestLogsCompare_WithServiceFilter(t *testing.T) {
 // LogsPerformance — additional action-branch tests
 // ===========================================================================
 
-func TestLogsPerformance_InvalidTimeRange(t *testing.T) {
+func TestLogsPerformance_InvalidSince(t *testing.T) {
 	deps := LogsDeps{
 		LogStore:        mocks.NewLogStore(),
 		ErrorGroupStore: mocks.NewErrorGroupStore(),
 	}
 
-	args := map[string]any{"action": "performance", "time_range": "invalid"}
+	args := map[string]any{"action": "performance", "since": "invalid"}
 	result, err := LogsPerformance(context.Background(), args, deps)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !result.IsError {
-		t.Error("expected IsError to be true for invalid time_range")
+		t.Error("expected IsError to be true for invalid since")
 	}
 	text := extractText(t, result)
-	if !strings.Contains(text, "invalid time_range") {
-		t.Errorf("expected 'invalid time_range' error, got %q", text)
+	if !strings.Contains(text, "invalid since") {
+		t.Errorf("expected 'invalid since' error, got %q", text)
 	}
 }
 
