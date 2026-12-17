@@ -56,6 +56,15 @@ type Options struct {
 	// representations are self-describing and readable either way.
 	CompressWALBodies bool
 
+	// WALSyncInterval selects the WAL's durability mode. Zero fsyncs before
+	// every ingest request returns (group commit shares one fsync across
+	// concurrent requests). A positive interval returns once the bytes are
+	// written and fsyncs from a background flusher at most once per interval:
+	// a power failure or kernel crash can lose up to that much acknowledged
+	// data (a process crash cannot — the bytes are already in the page cache).
+	// Rotation, seal and shutdown always fsync.
+	WALSyncInterval time.Duration
+
 	// LiveSealInterval enables progressive sealing of the unsealed hour (see
 	// liveseal.go): its rows are written out as indexed chunks at least this
 	// often, so queries over recent data stop scanning the WAL row by row.
@@ -100,6 +109,9 @@ func (o Options) normalized() Options {
 	}
 	if o.LiveSealInterval < 0 {
 		o.LiveSealInterval = 0
+	}
+	if o.WALSyncInterval < 0 {
+		o.WALSyncInterval = 0
 	}
 	return o
 }

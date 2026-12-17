@@ -76,6 +76,14 @@ type WALWriter struct {
 
 	// encode selects the record representation (raw or compressed bodies).
 	encode wal.EncodeOptions
+
+	// syncInterval, when positive, moves the fsync off the append path: Append
+	// returns once its bytes are written, and a background flusher fsyncs at
+	// most once per interval. Rotation and Close still fsync before handing
+	// the file off. Zero fsyncs every append (group commit).
+	syncInterval time.Duration
+	flushStop    chan struct{}
+	flushDone    chan struct{}
 }
 
 // NewWALWriter creates a new WAL writer with default options.
@@ -92,6 +100,8 @@ func newWALWriter(dataDir string, ring *RingBuffer, opts Options) (*WALWriter, e
 		ring:    ring,
 		now:     func() time.Time { return time.Now().UTC() },
 		encode:  wal.EncodeOptions{CompressBody: opts.CompressWALBodies},
+
+		syncInterval: opts.WALSyncInterval,
 	}
 	segHour, err := freeSegmentHour(dataDir, SegmentHourFromTime(w.now()))
 	if err != nil {
@@ -101,8 +111,41 @@ func newWALWriter(dataDir string, ring *RingBuffer, opts Options) (*WALWriter, e
 	if err := w.ensureWAL(segHour); err != nil {
 		return nil, err
 	}
-
+	w.startFlusher()
 	return w, nil
+}
+
+// startFlusher runs the interval fsync when syncInterval is set.
+func (w *WALWriter) startFlusher() {
+	if w.syncInterval <= 0 {
+		return
+	}
+	w.flushStop = make(chan struct{})
+	w.flushDone = make(chan struct{})
+	go func() {
+		defer close(w.flushDone)
+		ticker := time.NewTicker(w.syncInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-w.flushStop:
+				return
+			case <-ticker.C:
+				w.flushTail()
+			}
+		}
+	}()
+}
+
+// flushTail fsyncs whatever has been written since the last sync. It holds mu
+// so the file cannot be rotated or closed under the fsync; appends wait for
+// one fsync per interval, instead of one per request.
+func (w *WALWriter) flushTail() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.walFile != nil {
+		w.flushBeforeHandoff()
+	}
 }
 
 // maxSealedHourProbe bounds the search for a writable segment hour. Each step
@@ -221,6 +264,10 @@ func (w *WALWriter) Append(entries []chunk.Entry) ([]chunk.Entry, error) {
 	// writers or cores were available.
 	w.mu.Unlock()
 
+	if w.syncInterval > 0 {
+		// Interval mode: durable within syncInterval, by the flusher.
+		return entries, nil
+	}
 	if err := w.syncThrough(durableAt); err != nil {
 		return nil, err
 	}
@@ -344,8 +391,13 @@ func (w *WALWriter) Rotate() (sealingPath string, sealHour int64, entryCount int
 	return sealingPath, sealHour, entryCount, nil
 }
 
-// Close closes the WAL file.
+// Close stops the interval flusher, fsyncs and closes the WAL file.
 func (w *WALWriter) Close() error {
+	if w.flushStop != nil {
+		close(w.flushStop)
+		<-w.flushDone
+		w.flushStop = nil
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.walFile != nil {
