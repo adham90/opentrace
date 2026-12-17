@@ -9,13 +9,31 @@ set -euo pipefail
 #   curl -fsSL .../install.sh | OPENTRACE_DATA_DIR=/mnt/opentrace-data bash
 #
 # Non-interactive (no terminal): the domain prompt is skipped; pass
-# OPENTRACE_DOMAIN=trace.example.com to set up Caddy HTTPS anyway.
+# OPENTRACE_DOMAIN=trace.example.com to set up Caddy HTTPS anyway. A re-run
+# keeps the domain an earlier run configured.
+#
+# Re-running upgrades to the latest release and restarts the service; the data
+# directory is left as it is.
+#
+# OPENTRACE_BINARY_URL installs a specific release archive (a tar.gz holding
+# the opentrace binary, any URL curl accepts, including file://) instead of the
+# latest GitHub release. scripts/test_install_container.sh uses it to install
+# a local build.
 
 REPO="adham90/opentrace"
 BINARY_NAME="opentrace"
 INSTALL_DIR="${OPENTRACE_INSTALL_DIR:-/usr/local/bin}"
 DATA_DIR="${OPENTRACE_DATA_DIR:-/var/lib/opentrace}"
 SERVICE_NAME="opentrace"
+BINARY_URL="${OPENTRACE_BINARY_URL:-}"
+CADDYFILE="/etc/caddy/Caddyfile"
+PORT=8080
+HEALTH_WAIT_SECONDS=30
+
+SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+  SUDO="sudo"
+fi
 
 echo ""
 echo "  OpenTrace — Observability for AI coding agents"
@@ -43,26 +61,32 @@ echo "==> Detected ${OS}/${ARCH}"
 
 # ── Download binary ──────────────────────────────────────────
 
-echo "==> Downloading latest release..."
+if [ -n "$BINARY_URL" ]; then
+  echo "==> Downloading ${BINARY_URL}"
+  ARCHIVE="${BINARY_NAME}.tar.gz"
+  DOWNLOAD_URL="$BINARY_URL"
+else
+  echo "==> Downloading latest release..."
 
-LATEST_URL="https://github.com/${REPO}/releases/latest"
-VERSION=""
-if command -v curl &>/dev/null; then
-  VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' "${LATEST_URL}" 2>/dev/null | grep -oE '[^/]+$' | sed 's/^v//')
-elif command -v wget &>/dev/null; then
-  VERSION=$(wget --spider -S -O /dev/null "${LATEST_URL}" 2>&1 | grep -i 'Location:' | tail -1 | grep -oE '[^/]+$' | sed 's/^v//')
+  LATEST_URL="https://github.com/${REPO}/releases/latest"
+  VERSION=""
+  if command -v curl &>/dev/null; then
+    VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' "${LATEST_URL}" 2>/dev/null | grep -oE '[^/]+$' | sed 's/^v//')
+  elif command -v wget &>/dev/null; then
+    VERSION=$(wget --spider -S -O /dev/null "${LATEST_URL}" 2>&1 | grep -i 'Location:' | tail -1 | grep -oE '[^/]+$' | sed 's/^v//')
+  fi
+
+  if [ -z "$VERSION" ]; then
+    echo "ERROR: Could not determine latest version."
+    echo "Download manually from: https://github.com/${REPO}/releases"
+    exit 1
+  fi
+
+  echo "    Version: v${VERSION}"
+
+  ARCHIVE="${BINARY_NAME}_${VERSION}_${OS}_${ARCH}.tar.gz"
+  DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
 fi
-
-if [ -z "$VERSION" ]; then
-  echo "ERROR: Could not determine latest version."
-  echo "Download manually from: https://github.com/${REPO}/releases"
-  exit 1
-fi
-
-echo "    Version: v${VERSION}"
-
-ARCHIVE="${BINARY_NAME}_${VERSION}_${OS}_${ARCH}.tar.gz"
-DOWNLOAD_URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
 
 TMPDIR=$(mktemp -d)
 trap 'rm -rf "$TMPDIR"' EXIT
@@ -135,6 +159,14 @@ fi
 # docker run without -t). OPENTRACE_DOMAIN answers it non-interactively.
 
 DOMAIN="${OPENTRACE_DOMAIN:-}"
+# A re-run (an upgrade) keeps the domain an earlier run put in the Caddyfile,
+# so upgrading without a terminal does not silently drop HTTPS.
+if [ -z "$DOMAIN" ] && [ -f "$CADDYFILE" ] && grep -q "reverse_proxy 127.0.0.1:${PORT}" "$CADDYFILE"; then
+  DOMAIN=$(sed -n '1s/[[:space:]]*{.*$//p' "$CADDYFILE")
+  if [ -n "$DOMAIN" ]; then
+    echo "==> Keeping domain ${DOMAIN} from ${CADDYFILE} (set OPENTRACE_DOMAIN to change it)"
+  fi
+fi
 if [ -z "$DOMAIN" ]; then
   if [ -t 0 ]; then
     PROMPT_INPUT=/dev/stdin
@@ -161,32 +193,39 @@ if [ -n "$DOMAIN" ] && [ "$OS" = "linux" ]; then
   echo "==> Installing Caddy for automatic HTTPS..."
 
   # Install Caddy via official package repo
-  if command -v apt-get &>/dev/null; then
-    apt-get install -y debian-keyring debian-archive-keyring apt-transport-https >/dev/null 2>&1 || true
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null 2>&1 || true
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y caddy >/dev/null 2>&1 || true
+  if command -v caddy &>/dev/null; then
+    :
+  elif command -v apt-get &>/dev/null; then
+    $SUDO apt-get install -y debian-keyring debian-archive-keyring apt-transport-https gnupg >/dev/null 2>&1 || true
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | $SUDO gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg 2>/dev/null || true
+    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | $SUDO tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null 2>&1 || true
+    $SUDO apt-get update -qq >/dev/null 2>&1 || true
+    $SUDO apt-get install -y caddy >/dev/null 2>&1 || true
   elif command -v dnf &>/dev/null; then
-    dnf install -y 'dnf-command(copr)' >/dev/null 2>&1 || true
-    dnf copr enable -y @caddy/caddy >/dev/null 2>&1 || true
-    dnf install -y caddy >/dev/null 2>&1 || true
+    $SUDO dnf install -y 'dnf-command(copr)' >/dev/null 2>&1 || true
+    $SUDO dnf copr enable -y @caddy/caddy >/dev/null 2>&1 || true
+    $SUDO dnf install -y caddy >/dev/null 2>&1 || true
   fi
 
   if command -v caddy &>/dev/null; then
-    # Write Caddyfile
-    cat > /etc/caddy/Caddyfile <<CADDY
-${DOMAIN} {
-    reverse_proxy 127.0.0.1:8080
-}
-CADDY
+    $SUDO mkdir -p "$(dirname "$CADDYFILE")"
+    printf '%s {\n    reverse_proxy 127.0.0.1:%s\n}\n' "$DOMAIN" "$PORT" | $SUDO tee "$CADDYFILE" >/dev/null
 
-    systemctl reload caddy 2>/dev/null || systemctl restart caddy 2>/dev/null || true
+    $SUDO systemctl reload caddy 2>/dev/null || $SUDO systemctl restart caddy 2>/dev/null || true
     echo "    Caddy configured for ${DOMAIN} with automatic HTTPS"
     CONNECT_URL="https://${DOMAIN}"
   else
     echo "    WARNING: Could not install Caddy. Set up a reverse proxy manually."
   fi
+fi
+
+# Behind Caddy the server only needs loopback. Without it the connect command
+# printed below goes straight to port ${PORT}, so the server must listen on
+# every interface (and the firewall must let it through) for it to work.
+if [ -n "$CONNECT_URL" ]; then
+  LISTEN_ADDR="127.0.0.1:${PORT}"
+else
+  LISTEN_ADDR="0.0.0.0:${PORT}"
 fi
 
 # ── Configure firewall ───────────────────────────────────────
@@ -197,12 +236,17 @@ if command -v ufw &>/dev/null; then
     ufw allow 22/tcp comment "SSH" >/dev/null 2>&1 || true
     ufw allow 80/tcp comment "HTTP" >/dev/null 2>&1 || true
     ufw allow 443/tcp comment "HTTPS" >/dev/null 2>&1 || true
+    if [ -z "$CONNECT_URL" ]; then
+      ufw allow "${PORT}/tcp" comment "OpenTrace (no HTTPS)" >/dev/null 2>&1 || true
+    fi
   else
     sudo ufw allow 22/tcp comment "SSH" >/dev/null 2>&1 || true
     sudo ufw allow 80/tcp comment "HTTP" >/dev/null 2>&1 || true
     sudo ufw allow 443/tcp comment "HTTPS" >/dev/null 2>&1 || true
+    if [ -z "$CONNECT_URL" ]; then
+      sudo ufw allow "${PORT}/tcp" comment "OpenTrace (no HTTPS)" >/dev/null 2>&1 || true
+    fi
   fi
-  # Note: port 8080 is NOT opened — OpenTrace listens on localhost only
 fi
 
 # ── Create systemd service (Linux) ───────────────────────────
@@ -219,7 +263,7 @@ RequiresMountsFor=${DATA_DIR}
 [Service]
 Type=simple
 Environment=OPENTRACE_DATA_DIR=${DATA_DIR}
-Environment=OPENTRACE_LISTEN_ADDR=127.0.0.1:8080
+Environment=OPENTRACE_LISTEN_ADDR=${LISTEN_ADDR}
 ExecStart=${INSTALL_DIR}/${BINARY_NAME} serve
 Restart=always
 RestartSec=5
@@ -227,17 +271,31 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target"
 
-  if [ "$(id -u)" -eq 0 ]; then
-    echo "$SERVICE_CONTENT" > "$SERVICE_FILE"
-    systemctl daemon-reload
-    systemctl enable --now "$SERVICE_NAME"
-  else
-    echo "$SERVICE_CONTENT" | sudo tee "$SERVICE_FILE" > /dev/null
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now "$SERVICE_NAME"
-  fi
+  # restart, not enable --now: on a re-run the service is already running the
+  # old binary, and enable --now would leave it that way.
+  echo "$SERVICE_CONTENT" | $SUDO tee "$SERVICE_FILE" > /dev/null
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
+  $SUDO systemctl restart "$SERVICE_NAME"
 
-  echo "    Service ${SERVICE_NAME} started (localhost:8080)"
+  HEALTH_URL="http://127.0.0.1:${PORT}/healthz"
+  HEALTHY=0
+  for _ in $(seq 1 "$HEALTH_WAIT_SECONDS"); do
+    if command -v curl &>/dev/null; then
+      curl -fsS -o /dev/null --max-time 2 "$HEALTH_URL" 2>/dev/null && HEALTHY=1
+    else
+      wget -q -O /dev/null -T 2 "$HEALTH_URL" 2>/dev/null && HEALTHY=1
+    fi
+    [ "$HEALTHY" = "1" ] && break
+    sleep 1
+  done
+  if [ "$HEALTHY" = "1" ]; then
+    echo "    Service ${SERVICE_NAME} running on ${LISTEN_ADDR}"
+  else
+    echo "ERROR: ${SERVICE_NAME} did not answer ${HEALTH_URL} within ${HEALTH_WAIT_SECONDS}s."
+    echo "       See: journalctl -u ${SERVICE_NAME} -n 50"
+    exit 1
+  fi
 fi
 
 # ── Detect public IP (fallback if no domain) ─────────────────
@@ -254,7 +312,7 @@ if [ -z "$CONNECT_URL" ]; then
     PUBLIC_IP="YOUR_SERVER_IP"
   fi
 
-  CONNECT_URL="http://${PUBLIC_IP}:8080"
+  CONNECT_URL="http://${PUBLIC_IP}:${PORT}"
   echo ""
   echo "  WARNING: No domain configured — running without HTTPS."
   echo "  Tokens will be sent in plaintext. Set up a reverse proxy"
