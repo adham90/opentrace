@@ -221,7 +221,7 @@ func (s *Store) openChunkRows(seg *LoadedSegment, cm *ChunkMeta, params SearchPa
 	}
 
 	// Step 2: Open chunk and filter by column values
-	r, err := openChunk(chunkPath)
+	r, err := s.openChunk(chunkPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -261,10 +261,22 @@ func (s *Store) openChunkRows(seg *LoadedSegment, cm *ChunkMeta, params SearchPa
 // openChunk opens a sealed chunk file, refusing any format but the
 // block-granular one this build writes: an older file would be read through
 // code paths that no longer exist for it, so it is an error, not a fallback.
-func openChunk(path string) (*chunk.Reader, error) {
-	r, err := chunk.OpenReader(path)
+//
+// The parsed header and directory are kept in the column cache: a sealed
+// chunk never changes, and re-reading them cost every chunk scan two reads
+// and a directory parse.
+func (s *Store) openChunk(path string) (*chunk.Reader, error) {
+	key := columnKey{chunkPath: path, column: layoutCacheColumn}
+	var layout *chunk.Layout
+	if v, ok := s.columns.get(key); ok {
+		layout, _ = v.(*chunk.Layout)
+	}
+	r, err := chunk.OpenReaderLayout(path, layout)
 	if err != nil {
 		return nil, fmt.Errorf("open chunk: %w", err)
+	}
+	if layout == nil && r.Version == chunk.Version {
+		s.columns.put(key, r.Layout, r.Layout.Bytes())
 	}
 	if r.Version != chunk.Version {
 		r.Close()

@@ -64,6 +64,8 @@ const (
 	filterKindBlocks       = 1
 	// filterCacheColumn keys a chunk's parsed sidecar in the column cache.
 	filterCacheColumn = "\x00filters"
+	// layoutCacheColumn keys a chunk file's parsed directory there.
+	layoutCacheColumn = "\x00layout"
 )
 
 // chunkValueSetColumns are matched case-insensitively by the column filters.

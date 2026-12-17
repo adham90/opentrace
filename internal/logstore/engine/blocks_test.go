@@ -115,7 +115,7 @@ func TestBlockFiltersNarrowIDLookupsToTheirBlock(t *testing.T) {
 		for i := range seg.Meta.Chunks {
 			cm := &seg.Meta.Chunks[i]
 			chunkPath, _ := chunkFilePaths(seg, cm)
-			r, err := openChunk(chunkPath)
+			r, err := s.openChunk(chunkPath)
 			if err != nil {
 				t.Fatal(err)
 			}

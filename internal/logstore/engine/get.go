@@ -39,7 +39,7 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 		return nil, fmt.Errorf("%w: entry ID %d", ErrEntryNotFound, id)
 	}
 	chunkPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.col", chunkNum))
-	r, err := openChunk(chunkPath)
+	r, err := s.openChunk(chunkPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			// Retention can delete the segment between the lookup and the open.
