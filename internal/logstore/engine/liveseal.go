@@ -129,7 +129,7 @@ func (s *Store) extendLive(ls *liveSegment, limit int64, chunkRows int, fullOnly
 			werr = fmt.Errorf("live seal: WAL row %d has id %d, want %d", rows, batch[0].ID, want)
 			break
 		}
-		if werr = writeChunk(ls.dir, len(ls.acc.meta.Chunks), batch, ls.acc.meta); werr != nil {
+		if werr = writeChunk(ls.dir, len(ls.acc.meta.Chunks), batch, ls.acc.meta, s.opts.blockRows); werr != nil {
 			break
 		}
 		ls.acc.add(batch)

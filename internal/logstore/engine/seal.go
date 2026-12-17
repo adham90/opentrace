@@ -29,6 +29,12 @@ type SegmentMeta struct {
 	Dicts         map[string][]string `json:"dictionaries"`
 }
 
+// segmentFormatVersion is the on-disk format of segments this build writes
+// and the only one it reads: v3 is block-granular chunk files (chunk format
+// v3) with per-block ID filters in a v2 sidecar. Earlier segments are refused
+// at startup (see SegmentManager.scan) rather than read.
+const segmentFormatVersion = 3
+
 // effectiveSealChunkEntries resolves the physical row-group size for newly
 // sealed segments. It may be smaller than the logical ID chunk size; GetByID
 // resolves through meta.json ID ranges, so existing 50k chunks and new small
@@ -82,11 +88,12 @@ type HBucket struct {
 // Seal reads a WAL file, writes columnar chunks + inverted index + meta.json,
 // using full-size physical chunks. This is the 2-pass streaming seal process.
 func Seal(walPath string, segmentHour int64) (*SegmentMeta, error) {
-	return sealWAL(walPath, segmentHour, chunkSize)
+	return sealWAL(walPath, segmentHour, chunkSize, chunk.DefaultBlockRows)
 }
 
-// sealWAL is Seal with an explicit physical row-group size.
-func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta, error) {
+// sealWAL is Seal with an explicit physical row-group size and column block
+// size.
+func sealWAL(walPath string, segmentHour int64, chunkEntries, blockRows int) (*SegmentMeta, error) {
 	segDir := filepath.Dir(walPath)
 	segName := SegmentDirName(segmentHour)
 
@@ -132,7 +139,7 @@ func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta,
 			break
 		}
 		acc.add(batch)
-		if err := writeChunk(segDir, len(acc.meta.Chunks), batch, acc.meta); err != nil {
+		if err := writeChunk(segDir, len(acc.meta.Chunks), batch, acc.meta, blockRows); err != nil {
 			f.Close()
 			return nil, err
 		}
@@ -237,7 +244,7 @@ type metaAccumulator struct {
 func newMetaAccumulator(segName string, chunkEntries int) *metaAccumulator {
 	return &metaAccumulator{
 		meta: &SegmentMeta{
-			FormatVersion: 2,
+			FormatVersion: segmentFormatVersion,
 			ChunkEntries:  chunkEntries,
 			Segment:       segName,
 			Counts: MetaCounts{
@@ -354,12 +361,13 @@ func (a *metaAccumulator) snapshot() *SegmentMeta {
 }
 
 // writeChunk runs the write pass for one chunk: the columnar file plus its
-// inverted index, recorded in meta.
-func writeChunk(segDir string, ci int, entries []chunk.Entry, meta *SegmentMeta) error {
+// inverted index, recorded in meta. Columns are written in blocks of
+// blockRows rows.
+func writeChunk(segDir string, ci int, entries []chunk.Entry, meta *SegmentMeta, blockRows int) error {
 	chunkPath := filepath.Join(segDir, fmt.Sprintf("chunk_%03d.col", ci))
 	idxPath := filepath.Join(segDir, fmt.Sprintf("chunk_%03d.idx", ci))
 
-	w, err := chunk.NewWriter(chunkPath, entries)
+	w, err := chunk.NewBlockWriter(chunkPath, entries, blockRows)
 	if err != nil {
 		return fmt.Errorf("create chunk %d: %w", ci, err)
 	}
@@ -384,7 +392,7 @@ func writeChunk(segDir string, ci int, entries []chunk.Entry, meta *SegmentMeta)
 		EntryCount: len(entries),
 		IDRange:    [2]int64{entries[0].ID, entries[len(entries)-1].ID},
 	}
-	filters := chunkStats(entries, &cm)
+	filters := chunkStats(entries, &cm, blockRows)
 	addTermFilter(filters, &cm, idxBuilder)
 	if err := writeChunkFilters(chunkFilterPath(segDir, ci), filters, cm.Filters); err != nil {
 		return fmt.Errorf("write filters %d: %w", ci, err)
