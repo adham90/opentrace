@@ -679,10 +679,6 @@ func (m *mockMCPActivityStore) SetSuggestionTracking(_ context.Context, _ string
 	return nil
 }
 
-func (m *mockMCPActivityStore) UpdateFollowedBy(_ context.Context, _ string, _ int, _ string) error {
-	return nil
-}
-
 // mockCodeEntityStore implements store.CodeEntityStore for testing.
 type mockCodeEntityStore struct{}
 

@@ -18,7 +18,7 @@ import (
 // maxBodyReadBytes limits how much of the response body we read for body matching (1 MB).
 const maxBodyReadBytes = 1 << 20
 
-// defaultRetries is used when hc.Retries is 0 (backward compatible — no retries).
+// defaultRetries is used when hc.Retries is 0: no retries.
 const defaultRetries = 0
 
 // retryDelays defines the sleep durations between retry attempts.

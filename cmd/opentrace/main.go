@@ -5,7 +5,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -215,7 +214,7 @@ func initApp(ctx context.Context, owner bool) (*server.Deps, *engine.Store, erro
 	reconnectConnectors(ctx, stores.DSStore, stores.LogStore, registry, cfg, stores.SettingsStore)
 
 	return &server.Deps{
-		DB:        bunDB.DB, // underlying *sql.DB for backward compat
+		DB:        bunDB.DB, // raw *sql.DB for queries outside the stores
 		Cfg:       cfg,
 		Stores:    stores,
 		Registry:  registry,
@@ -621,10 +620,6 @@ func run() error {
 func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue, autoWatcher *watcher.AutoWatcher, senders []messageSender) (*jobs.Worker, *jobs.Scheduler) {
 	jobWorker := jobs.NewWorker(jobQueue)
 	jobScheduler := jobs.NewScheduler(jobQueue)
-
-	for _, jobType := range retiredJobTypes {
-		jobWorker.Register(jobType, func(context.Context, json.RawMessage) error { return nil })
-	}
 
 	// Post-deploy check-ins. Always registered: the enqueue side is what
 	// decides whether any exist, and an unregistered type would strand them.
