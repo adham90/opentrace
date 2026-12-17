@@ -54,7 +54,6 @@ type Handler struct {
 	Cfg              *config.Config
 	WatchStream      WatchStreamEvaluator
 	AutoWatch        AutoWatcher
-	Queue            *Queue
 
 	logsConnMu sync.Mutex
 
@@ -311,29 +310,17 @@ func (h *Handler) checkBatchDup(w http.ResponseWriter, r *http.Request) (batchID
 	return batchID, false
 }
 
-// storeAndRespond applies sampling rules, inserts the entries (via the async
-// queue when configured), records the batch ID, fires post-insert side-effects
-// (error grouping, watch evaluation), and writes the ingest response. Shared by
-// the nested (/api/logs) and flat (/api/v2/logs) handlers so both SDKs get
-// identical treatment.
+// storeAndRespond applies sampling rules, inserts the entries, records the
+// batch ID, fires post-insert side-effects (error grouping, watch evaluation),
+// and writes the ingest response. Shared by the nested (/api/logs) and flat
+// (/api/v2/logs) handlers so both SDKs get identical treatment.
 func (h *Handler) storeAndRespond(w http.ResponseWriter, r *http.Request, logEntries []store.LogEntry, batchID string) {
 	originalCount := len(logEntries)
 	if h.SettingsStore != nil {
 		logEntries = h.cachedSamplingRules(r.Context()).apply(logEntries)
 	}
 
-	// Use the async ingest queue when configured, EXCEPT for batches that carry
-	// an X-Batch-ID: recording a batch permanently suppresses the SDK's retry of
-	// it, so the batch must not be recorded until the data is actually durable.
-	// Enqueue only buffers, so acking a buffered batch made a later flush failure
-	// unrecoverable — the retry would be answered with {"deduplicated": true}.
-	var count int
-	var err error
-	if h.Queue != nil && batchID == "" {
-		count, err = h.Queue.Enqueue(r.Context(), logEntries)
-	} else {
-		count, err = h.LogStore.BatchInsert(r.Context(), logEntries)
-	}
+	count, err := h.LogStore.BatchInsert(r.Context(), logEntries)
 	if err != nil {
 		server.WriteError(w, http.StatusInternalServerError, "failed to insert logs")
 		return

@@ -666,7 +666,7 @@ type shutdownParams struct {
 //
 //  1. stop accepting new work (Unix listener),
 //  2. drain in-flight HTTP handlers, then flush the API server's queues
-//     (srv.Shutdown flushes the async ingest queue into the log engine),
+//     (srv.Shutdown drains the ingest post-processing pool),
 //  3. drain in-flight Unix-socket ingests,
 //  4. stop background workers.
 //

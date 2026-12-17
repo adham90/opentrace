@@ -110,7 +110,6 @@ type ServerDeps struct {
 	Cfg                  *config.Config
 	WatchStreamEvaluator *watcher.WatchStreamEvaluator
 	WatchMetrics         *watcher.WatchMetrics
-	IngestQueue          *ingest.Queue
 	AutoWatcher          *watcher.AutoWatcher
 	ReliabilityProvider  ReliabilityProvider
 	SharedDeps           *server.Deps
@@ -184,7 +183,6 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 		DSStore:          deps.Stores.DSStore,
 		Registry:         deps.Registry,
 		Cfg:              deps.Cfg,
-		Queue:            deps.IngestQueue,
 	}
 	cfg := deps.Cfg
 	performance := cfg.EffectivePerformance()
@@ -370,10 +368,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.sseGate.Stop()
 	}
 
-	// Flush and stop the ingest queue before closing other resources
-	if s.ingestHandler != nil && s.ingestHandler.Queue != nil {
-		s.ingestHandler.Queue.Stop()
-	}
 	if s.ingestHandler != nil {
 		if err := s.ingestHandler.StopPostProcessor(ctx); err != nil {
 			return err
