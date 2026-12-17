@@ -62,8 +62,7 @@ func (g *Gateway) Tool() *mcp.Tool {
 	return &mcp.Tool{
 		Name: "opentrace",
 		Description: `OpenTrace monitoring gateway, including actions that change state. ` +
-			`Call: tool=<name> action=<action>, plus ` + sharedParamNames() + ` as top-level arguments ` +
-			`and anything else in params={...}. ` +
+			`Call: tool=<name> action=<action>; the common filters are top-level arguments, anything else goes in params={...}. ` +
 			`tool="discover" lists tools; tool="describe" action="<tool>" (or "<tool>.<action>") lists each action's parameters. ` +
 			`"since" sets the time window everywhere (e.g. "1h", "24h", "7d", "last_deploy").`,
 		InputSchema: gatewayInputSchema(),
@@ -126,8 +125,7 @@ func (g *Gateway) ReadTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name: ReadToolName,
 		Description: `Read-only OpenTrace: logs, errors, requests, traces, users, deploys and database health from production. ` +
-			`Safe to call without asking. Call: tool=<name> action=<action>, plus ` + sharedParamNames() + ` as top-level arguments ` +
-			`and anything else in params={...}. ` +
+			`Safe to call without asking. Call: tool=<name> action=<action>; the common filters are top-level arguments, anything else goes in params={...}. ` +
 			`tool="discover" lists tools; tool="describe" action="<tool>" (or "<tool>.<action>") lists each action's parameters. ` +
 			`"since" sets the time window everywhere (e.g. "1h", "24h", "7d", "last_deploy"). ` +
 			`Actions that change state (resolve an error, create a watch) are on the "opentrace" tool.`,
@@ -238,11 +236,7 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 		}
 		detail := requestedDetail(args)
 
-		if quiet || detail == "brief" {
-			result = g.postProcess(result, quiet, detail)
-		}
-
-		return result, nil
+		return g.postProcess(result, quiet, detail), nil
 	}
 }
 
@@ -264,75 +258,89 @@ func requestedDetail(args map[string]any) string {
 	return d
 }
 
-// postProcess applies quiet mode and detail level to a tool result.
+// postProcess shapes a successful tool result for the requested detail level
+// and quiet flag. Any detail other than "full" or "brief" means compact (see
+// compactResponse); brief additionally cuts top-level lists to three items;
+// full leaves the handler's output as it was. A JSON-object result is also
+// returned as structuredContent.
 func (g *Gateway) postProcess(result *mcp.CallToolResult, quiet bool, detail string) *mcp.CallToolResult {
 	if result == nil || result.IsError {
 		return result
 	}
 
-	// Parse the JSON text content.
 	for i, content := range result.Content {
 		tc, ok := content.(*mcp.TextContent)
 		if !ok {
 			continue
 		}
-
-		var data map[string]any
-		if err := json.Unmarshal([]byte(tc.Text), &data); err != nil {
+		data, ok := decodeObject(tc.Text)
+		if !ok {
 			continue
 		}
 
-		modified := false
-
-		// Quiet mode: remove suggested_tools and investigation_context.
-		if quiet {
-			if _, ok := data["suggested_tools"]; ok {
-				delete(data, "suggested_tools")
-				modified = true
-			}
-			if _, ok := data["investigation_context"]; ok {
+		if quiet || detail != detailFull {
+			if quiet {
+				delete(data, suggestionsKey)
 				delete(data, "investigation_context")
-				modified = true
 			}
-		}
-
-		// Brief mode: truncate arrays to 3 items, shorten messages.
-		if detail == "brief" {
-			modified = truncateForBrief(data) || modified
-		}
-
-		if modified {
-			newJSON, err := json.Marshal(data)
-			if err == nil {
+			if detail != detailFull {
+				compactResponse(data)
+			}
+			if detail == detailBrief {
+				truncateForBrief(data)
+			}
+			if out, err := encodeObject(data); err == nil {
 				// TextContent is a pointer in go-sdk, so mutate in place.
-				tc.Text = string(newJSON)
-				result.Content[i] = tc
+				tc.Text = string(out)
 			}
+		}
+		if i == 0 {
+			result.StructuredContent = json.RawMessage(tc.Text)
 		}
 	}
 
 	return result
 }
 
-// truncateForBrief truncates arrays to 3 items and adds counts.
+// truncateForBrief truncates top-level arrays to briefArrayCap items, records
+// how many there were, and reports whether anything was cut.
 func truncateForBrief(data map[string]any) bool {
 	modified := false
 	for key, val := range data {
-		switch v := val.(type) {
-		case []any:
-			if len(v) > 3 {
-				data[key] = v[:3]
-				data[key+"_total"] = len(v)
-				data[key+"_truncated"] = true
-				modified = true
-			}
+		if v, ok := val.([]any); ok && len(v) > briefArrayCap {
+			data[key] = v[:briefArrayCap]
+			data[key+"_total"] = len(v)
+			data[key+"_truncated"] = true
+			modified = true
 		}
 	}
 	return modified
 }
 
-// handleDiscover returns a compact catalog of available tools.
+// discoverTool is a tool's compact discover entry: what it is for, what it
+// can do, and which of those actions change state.
+type discoverTool struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Actions     []string `json:"actions,omitempty"`
+	Mutating    []string `json:"mutating_actions,omitempty"`
+}
+
+// compactDiscoverEntry trims a catalog entry to what an agent needs to pick a
+// tool; describe has the rest.
+func compactDiscoverEntry(e GatewayEntry) discoverTool {
+	t := discoverTool{Name: e.Name, Description: shortDescription(e.Description, e.Actions), Actions: e.Actions}
+	for _, a := range e.Actions {
+		if IsMutating(e.Name, a) {
+			t.Mutating = append(t.Mutating, a)
+		}
+	}
+	return t
+}
+
+// handleDiscover returns a catalog of available tools, grouped by category.
 func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, error) {
+	full := requestedDetail(args) == detailFull
 	categoryFilter, _ := args["action"].(string)
 
 	var filtered []GatewayEntry
@@ -346,8 +354,8 @@ func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, erro
 
 	// Group by category.
 	type categoryGroup struct {
-		Category string         `json:"category"`
-		Tools    []GatewayEntry `json:"tools"`
+		Category string `json:"category"`
+		Tools    any    `json:"tools"`
 	}
 
 	categoryOrder := make([]string, 0)
@@ -365,17 +373,22 @@ func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, erro
 
 	groups := make([]categoryGroup, 0, len(categoryOrder))
 	for _, cat := range categoryOrder {
-		groups = append(groups, categoryGroup{
-			Category: cat,
-			Tools:    grouped[cat],
-		})
+		var catTools any = grouped[cat]
+		if !full {
+			compact := make([]discoverTool, 0, len(grouped[cat]))
+			for _, e := range grouped[cat] {
+				compact = append(compact, compactDiscoverEntry(e))
+			}
+			catTools = compact
+		}
+		groups = append(groups, categoryGroup{Category: cat, Tools: catTools})
 	}
 
 	resp := map[string]any{
 		"total_tools": len(filtered),
 		"categories":  groups,
-		"usage":       `opentrace(tool="<name>", action="<action>", params={...})`,
-		"tip":         `Use tool="describe" action="<tool_name>" for full parameter documentation.`,
+		"usage":       `tool="<name>" action="<action>"; pass ` + sharedParamNames() + ` top-level, anything else in params={...}`,
+		"tip":         `tool="describe" action="<tool>" (or "<tool>.<action>") lists each action's parameters.`,
 	}
 
 	data, err := json.Marshal(resp)
