@@ -220,6 +220,11 @@ fi
 
 echo ""
 echo "  Done. Open Claude Code in this project — OpenTrace is connected."
+echo "  Tell your agent when to use it — paste the snippet from %s into AGENTS.md or CLAUDE.md"
 echo ""
-`, serverURL, serverURL)
+`, serverURL, serverURL, agentDocsURL)
 }
+
+// agentDocsURL is the agent-instructions snippet the connect script points
+// users to after wiring up .mcp.json.
+const agentDocsURL = "https://github.com/adham90/opentrace/blob/main/docs/agents.md"

@@ -7,6 +7,9 @@ services:
       - opentrace-data:/data
     env_file: .env
     restart: unless-stopped
+    # Room for the final seal and, with OPENTRACE_BACKUP_URL set, the final
+    # off-box upload. Docker's default is 10s, after which it sends SIGKILL.
+    stop_grace_period: 90s
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
 

@@ -77,8 +77,12 @@ func (c *Client) LogTail(after int64, limit int, level, service, search, env str
 }
 
 // ErrorsTop fetches GET /api/cli/errors/top.
-func (c *Client) ErrorsTop(limit int, since, service string) (*ErrorGroupsResponse, error) {
+// env scopes to a single environment; pass "" to query every env.
+func (c *Client) ErrorsTop(limit int, since, service, env string) (*ErrorGroupsResponse, error) {
 	params := url.Values{}
+	if env != "" {
+		params.Set("env", env)
+	}
 	if limit > 0 {
 		params.Set("limit", strconv.Itoa(limit))
 	}
