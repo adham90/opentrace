@@ -373,7 +373,7 @@ For clients that only speak stdio, `opentrace mcp` runs in one of two modes:
   }
   ```
 
-- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` then picks the user and role. Use this only on the machine that holds the data.
+- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` is still required and picks the user, role and environments; without a valid token it serves no tools. Use this only on the machine that holds the data.
 
 ---
 

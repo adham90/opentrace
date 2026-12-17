@@ -3,6 +3,9 @@ package mcp
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -142,41 +145,19 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 // given connector registry plus watcher/alert management tools.
 // It blocks until the connection is closed.
 //
-// When UserStore and MCPToken are provided, the token is validated against the
-// user database. Invalid/disabled tokens result in zero tools being registered
-// (the server stays alive but is useless). Members get read-only tools; admins
-// get all tools. When no UserStore is provided (backward compat), all tools
-// are registered.
+// The MCP token picks the user: members get read-only tools, admins get all
+// tools. Access fails closed: without a user store, without a token, or with
+// an invalid or disabled token, the server starts with zero tools (it
+// stays alive but is useless) and logs why to stderr.
 //
 // The authenticated user's EnvScope is attached to the run context so tool
 // handlers can honour multi-env authorization via ScopeFromContext. Stdio
 // serves a single user for the life of the process, so the scope is fixed
-// at startup — unlike the SSE path, there is no per-request middleware.
+// at startup — unlike the HTTP path, there is no per-request middleware.
 func Serve(deps Deps) error {
-	// Determine access level.
-	isAdmin := true // default: full access (backward compat)
-	hasAccess := true
-	var user *store.User
-
-	if deps.UserStore != nil && deps.MCPToken != "" {
-		parentCtx := deps.Ctx
-		if parentCtx == nil {
-			parentCtx = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
-		u, err := deps.UserStore.GetByMCPToken(ctx, deps.MCPToken)
-		cancel()
-		if err != nil || u == nil {
-			// Invalid token — serve with zero tools.
-			hasAccess = false
-		} else {
-			user = u
-			isAdmin = u.Role == store.RoleAdmin
-		}
-	}
-
-	if !hasAccess {
-		// Start server with zero tools — stays alive but useless.
+	user, err := stdioUser(deps)
+	if err != nil {
+		slog.Warn("mcp: serving no tools", "error", err)
 		name := deps.ServerName
 		if name == "" {
 			name = "opentrace"
@@ -203,18 +184,13 @@ func Serve(deps Deps) error {
 		deps.ActivityLogger = NewActivityLogger(alCtx, deps.MCPActivityStore, activityLogBuffer, activityLogWorkers)
 	}
 
-	s := NewConfiguredServer(deps, isAdmin, nil)
+	s := NewConfiguredServer(deps, user.Role == store.RoleAdmin, nil)
 
-	// Build the run context with the user's env scope attached so tool
-	// handlers can resolve authorization via ScopeFromContext. When no
-	// user was loaded (e.g. missing UserStore — backward compat path),
-	// the scope is empty and handlers fall back to their own defaults.
-	runCtx := context.Background()
-	if user != nil {
-		runCtx = envscope.With(runCtx, envscope.FromUser(user))
-	}
+	// Attach the user's env scope so tool handlers can resolve
+	// authorization via ScopeFromContext.
+	runCtx := envscope.With(context.Background(), envscope.FromUser(user))
 
-	err := s.Run(runCtx, &mcp.StdioTransport{})
+	err = s.Run(runCtx, &mcp.StdioTransport{})
 
 	// Clean up on exit.
 	if deps.ActivityLogger != nil {
@@ -222,4 +198,33 @@ func Serve(deps Deps) error {
 	}
 
 	return err
+}
+
+// errStdioAccess is the reason stdioUser refuses a caller.
+var errStdioAccess = errors.New("mcp: access denied")
+
+// stdioTokenLookupTimeout bounds the MCP token lookup at startup.
+const stdioTokenLookupTimeout = 10 * time.Second
+
+// stdioUser authenticates the stdio caller by OPENTRACE_MCP_TOKEN. It fails
+// closed: a missing user store and a missing, unknown or disabled token are
+// all refused.
+func stdioUser(deps Deps) (*store.User, error) {
+	if deps.UserStore == nil {
+		return nil, fmt.Errorf("%w: no user store configured", errStdioAccess)
+	}
+	if deps.MCPToken == "" {
+		return nil, fmt.Errorf("%w: OPENTRACE_MCP_TOKEN is not set", errStdioAccess)
+	}
+	parentCtx := deps.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, stdioTokenLookupTimeout)
+	defer cancel()
+	u, err := deps.UserStore.GetByMCPToken(ctx, deps.MCPToken)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("%w: invalid or disabled MCP token", errStdioAccess)
+	}
+	return u, nil
 }
