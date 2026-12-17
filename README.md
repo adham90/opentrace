@@ -384,10 +384,57 @@ Server-side environment variables (`.env` file):
 | `OPENTRACE_ONCALL_GITHUB_REPO` | _(empty)_ | `owner/name` — file each diagnosis as a deduped GitHub issue |
 | `OPENTRACE_CATCHUP_PUSH_INTERVAL` | `24h` | Push the catch-up brief to Telegram/Slack on this cadence; `off` disables |
 | `OPENTRACE_CRITICAL_PATHS` | _(empty)_ | Comma-separated money-path patterns (`/checkout,billing`) — matches sort first |
+| `OPENTRACE_BACKUP_URL` | _(empty — backups off)_ | `s3://bucket/prefix` — turns on continuous off-box backups (see [Backups](#backups)) |
+| `OPENTRACE_BACKUP_ENDPOINT` | AWS S3 | S3-compatible endpoint, e.g. `https://<account>.r2.cloudflarestorage.com` |
+| `OPENTRACE_BACKUP_REGION` | `us-east-1` | Bucket region (`auto` for R2) |
+| `OPENTRACE_BACKUP_ACCESS_KEY_ID` / `OPENTRACE_BACKUP_SECRET_ACCESS_KEY` | _(empty)_ | Credentials for the bucket |
+| `OPENTRACE_BACKUP_INTERVAL` | `6h` | How often the SQLite database is snapshotted (min `5m`) |
+| `OPENTRACE_BACKUP_KEEP_SNAPSHOTS` | `28` | Database snapshots kept in the bucket |
 
 See [`.env.example`](.env.example) for all options.
 
 Alert delivery to Slack and Telegram is configured at runtime, not via environment variables — see [`docs/notifications.md`](docs/notifications.md).
+
+### Backups
+
+A persistent volume survives the VM, not the volume. Set `OPENTRACE_BACKUP_URL`
+and OpenTrace keeps a copy of everything in any S3-compatible bucket — AWS S3,
+Cloudflare R2, Backblaze B2, Hetzner Object Storage, MinIO:
+
+```bash
+OPENTRACE_BACKUP_URL=s3://my-bucket/opentrace
+OPENTRACE_BACKUP_ENDPOINT=https://<account>.r2.cloudflarestorage.com   # omit for AWS S3
+OPENTRACE_BACKUP_REGION=auto                                          # R2; your region elsewhere
+OPENTRACE_BACKUP_ACCESS_KEY_ID=...
+OPENTRACE_BACKUP_SECRET_ACCESS_KEY=...
+```
+
+- **Logs** — each hourly segment is uploaded once, right after it is sealed
+  (segments never change afterwards). The bucket follows your log retention:
+  segments older than it are deleted there too.
+- **Database** — a consistent SQLite snapshot (`VACUUM INTO`, gzip'd) every
+  `OPENTRACE_BACKUP_INTERVAL` and again on graceful shutdown; the newest
+  `OPENTRACE_BACKUP_KEEP_SNAPSHOTS` are kept.
+- **What can be lost** — logs from the current, not-yet-sealed hour, and
+  database changes since the last snapshot, if the volume dies without a clean
+  shutdown.
+
+The shutdown upload is bounded by `OPENTRACE_BACKUP_SHUTDOWN_TIMEOUT` (`60s`).
+Give the process that long to stop: `docker-compose.prod.yml` sets
+`stop_grace_period`, systemd waits 90s by default, and on Fly set
+`kill_timeout` (it defaults to 5s).
+
+To rebuild a server from the bucket, stop OpenTrace, set the same
+`OPENTRACE_BACKUP_*` variables and run:
+
+```bash
+opentrace restore --from-remote                     # newest database snapshot
+opentrace restore --from-remote --snapshot opentrace-20261217T060000Z.db.gz
+```
+
+It downloads every log segment missing locally and restores the database
+(keeping a safety copy of any existing one). `opentrace backup` still writes a
+local SQLite-only copy for ad-hoc use.
 
 ---
 

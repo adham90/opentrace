@@ -25,6 +25,7 @@ import (
 	dbstore "github.com/adham90/opentrace/internal/adapter/sqlite"
 	"github.com/adham90/opentrace/internal/api"
 	"github.com/adham90/opentrace/internal/backup"
+	"github.com/adham90/opentrace/internal/backup/remote"
 	"github.com/adham90/opentrace/internal/config"
 	"github.com/adham90/opentrace/internal/connector"
 	"github.com/adham90/opentrace/internal/cryptoutil"
@@ -123,7 +124,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  mcp       Start the MCP stdio server")
 	fmt.Fprintln(w, "  seed      Initialize sample data")
 	fmt.Fprintln(w, "  backup    Create a database backup")
-	fmt.Fprintln(w, "  restore   Restore database from a backup")
+	fmt.Fprintln(w, "  restore   Restore database (or the whole data dir) from a backup")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "CLI commands (connect to a running server):")
 	fmt.Fprintln(w, "  status    Show server health and summary stats")
@@ -138,7 +139,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Restore options:")
 	fmt.Fprintln(w, "  opentrace restore --from <backup-file>")
-	fmt.Fprintln(w, "    -f, --from     Backup file to restore from (required)")
+	fmt.Fprintln(w, "    -f, --from     Backup file to restore from")
+	fmt.Fprintln(w, "  opentrace restore --from-remote [--snapshot <name>]")
+	fmt.Fprintln(w, "    --from-remote  Rebuild the data dir from OPENTRACE_BACKUP_URL (stop the server first)")
+	fmt.Fprintln(w, "    --snapshot     Database snapshot to restore (default: newest)")
 }
 
 // initApp performs shared initialization: config, SQLite database,
@@ -372,7 +376,14 @@ func run() error {
 	// Teardown order (connectors → seal WAL → close engine → close DB) lives in
 	// teardownApp; it runs after gracefulShutdown has drained HTTP and stopped
 	// the background workers, so nothing is still writing when the WAL is sealed.
-	defer teardownApp(deps, logEngine, true)
+	// The off-box backup's final pass runs last, so it ships the segment that
+	// final seal produced.
+	var offsite *remote.Backupper
+	var offsiteTimeout time.Duration
+	defer func() {
+		teardownApp(deps, logEngine, true)
+		offsite.Shutdown(offsiteTimeout)
+	}()
 
 	// Never silently run with ingest/CLI endpoints wide open.
 	if err := ensureAPIKey(ctx, deps); err != nil {
@@ -380,6 +391,11 @@ func run() error {
 	}
 
 	startHourlySeal(ctx, logEngine)
+
+	offsite, offsiteTimeout, err = startRemoteBackup(ctx, deps)
+	if err != nil {
+		return err
+	}
 
 	// Agent-first watch components
 	watchMetrics := watcher.NewWatchMetrics(deps.LogStore)
@@ -900,6 +916,8 @@ func runRestore() error {
 
 	// Parse args
 	srcPath := ""
+	fromRemote := false
+	snapshot := ""
 	for i := 2; i < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--from", "-f":
@@ -907,11 +925,21 @@ func runRestore() error {
 				srcPath = os.Args[i+1]
 				i++
 			}
+		case "--from-remote":
+			fromRemote = true
+		case "--snapshot":
+			if i+1 < len(os.Args) {
+				snapshot = os.Args[i+1]
+				i++
+			}
 		}
 	}
 
+	if fromRemote {
+		return runRemoteRestore(cfg, snapshot)
+	}
 	if srcPath == "" {
-		return fmt.Errorf("usage: opentrace restore --from <backup-file>")
+		return fmt.Errorf("usage: opentrace restore --from <backup-file> | --from-remote [--snapshot <name>]")
 	}
 
 	ctx := context.Background()
