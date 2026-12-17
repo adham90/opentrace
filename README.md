@@ -47,7 +47,7 @@ Agent:  Error rate on POST /api/checkout spiked from 0.1% to 4.2%
 Your App                                Your Server
 ┌──────────────────────┐               ┌──────────────────────────────────┐
 │                      │               │         OpenTrace Server          │
-│  SDK (Ruby / Node)   │── POST ──────>│                                  │
+│  SDK (Go/Ruby/Node)  │── POST ──────>│                                  │
 │  Thin, async, non-   │  /api/v2/logs │  Ingest Pipeline                 │
 │  blocking. Just      │  flat JSON    │    PII scrub → fingerprint →     │
 │  serialize & send.   │               │    expand in-request logs         │
@@ -103,6 +103,26 @@ Every entry captured by the SDK flows through the full pipeline — PII scrubbin
 
 ## Get Started
 
+Run **one OpenTrace server per project**, on its own small VM or container, and
+point every instance of your app at it. Ten web servers and three workers all
+send to the same place, each entry tagged with its host, so the agent sees one
+picture. Nothing runs next to your app except the SDK, which batches in memory
+and sends in the background.
+
+```mermaid
+flowchart LR
+  A1[web server 1 + SDK] --> OT
+  A2[web server 2 + SDK] --> OT
+  A3[worker + SDK] --> OT
+  OT[OpenTrace server] --> V[(persistent volume /data)]
+  Agent[Claude Code / Cursor] -->|MCP| OT
+```
+
+**Keep `/data` on a persistent volume** (Fly volume, Render disk, Hetzner or
+DigitalOcean Volume, EBS). Everything OpenTrace knows lives there; a volume
+outlives the VM, so you can destroy and recreate the server without losing a
+log. All the deploy options below set this up.
+
 ### 1. Deploy the server
 
 Pick one:
@@ -112,8 +132,14 @@ Pick one:
 
 ```bash
 ssh root@your-server
-curl -fsSL https://raw.githubusercontent.com/adham90/opentrace/main/scripts/install.sh | bash
+# Attach and mount a block volume first, then point the data at it:
+curl -fsSL https://raw.githubusercontent.com/adham90/opentrace/main/scripts/install.sh | OPENTRACE_DATA_DIR=/mnt/opentrace-data bash
 ```
+
+On Hetzner, `./deploy/deploy.sh --domain trace.example.com` does all of it: it
+creates the server **and a Hetzner Volume for the data**. Run it again with the
+same `--server-name` after deleting the server and the volume, data and API key
+come back.
 
 The installer:
 - Downloads the latest binary
@@ -155,6 +181,11 @@ docker compose -f docker-compose.prod.yml up -d
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/adham90/opentrace) |
 | **DigitalOcean** | [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/adham90/opentrace/tree/main) |
 
+Render and Fly mount a persistent disk at `/data` automatically. On Railway,
+add a Volume at `/data` in the service settings. **DigitalOcean App Platform
+has no persistent disk** — every redeploy starts empty, so use it only to try
+OpenTrace; for real use, run a Droplet with a Volume and the VPS installer.
+
 </details>
 
 ### 2. Connect your project
@@ -165,7 +196,7 @@ In your project directory, run the connect command the installer printed:
 curl -s https://your-server.com/connect | bash
 ```
 
-**No client install needed.** Just curl and bash. The script creates `.mcp.json` in your project — Claude Code reads this file and connects to OpenTrace automatically.
+**No client install needed.** Just curl and bash. The script creates `.mcp.json` in your project — Claude Code reads this file and connects to OpenTrace automatically — and pre-approves the read-only `opentrace_read` tool, so the agent can investigate production without asking you on every call. Anything that changes state (resolving an error, creating a watch) goes through the `opentrace` tool and still asks.
 
 ### 3. Set up the SDK
 
@@ -177,8 +208,22 @@ The agent detects your framework, installs the SDK, configures it with the corre
 
 | SDK | Platform | Install |
 |---|---|---|
+| [opentrace (Go)](sdk/go) | Go | `go get github.com/adham90/opentrace/sdk/go` |
 | [opentrace](https://github.com/adham90/opentrace-ruby) | Ruby / Rails | `gem 'opentrace'` |
 | [@opentrace-sdk/node](https://github.com/adham90/opentrace_node) | Node.js | `npm install @opentrace-sdk/node` |
+
+In Go it is three lines in `main` — requests, panics, slog lines, SQL and
+outbound calls are then recorded and tied together by request:
+
+```go
+ot := opentrace.New(opentrace.Config{Service: "api"}) // reads OPENTRACE_URL, OPENTRACE_API_KEY
+defer ot.Close()
+slog.SetDefault(ot.Logger())
+http.ListenAndServe(":8080", ot.Middleware(mux))
+```
+
+See [sdk/go](sdk/go) for SQL (`opentrace.OpenDB`), outbound HTTP
+(`ot.Transport`) and background jobs (`ot.StartJob`).
 
 The SDK captures structured logs, request lifecycle data (SQL queries, external API calls, cache metrics, view rendering, email delivery), error traces with stack traces, and runtime metrics — all sent as flat JSON with async I/O. Your app never blocks.
 
@@ -283,7 +328,7 @@ Set `OPENTRACE_HEARTBEAT_URL` and the server pings it every minute. If the box d
 
 ## MCP Tools
 
-OpenTrace exposes 14 tools with 90+ actions via MCP. Each tool returns `suggested_tools` with pre-filled arguments so the agent knows what to call next.
+OpenTrace exposes its tools through two MCP tools with the same arguments: `opentrace_read`, which is read-only and safe to auto-approve, and `opentrace`, which can also change state (resolve errors, create watches, admin). Each result returns `suggested_tools` with pre-filled arguments so the agent knows what to call next.
 
 | Tool | Actions | What it does |
 |---|---|---|
@@ -326,7 +371,8 @@ Server-side environment variables (`.env` file):
 | Variable | Default | Description |
 |---|---|---|
 | `OPENTRACE_LISTEN_ADDR` | `127.0.0.1:8080` | HTTP listen address |
-| `OPENTRACE_DATA_DIR` | `~/.opentrace` | Data directory (SQLite + log segments) |
+| `OPENTRACE_DATA_DIR` | `~/.opentrace` | Data directory (SQLite + log segments). Put it on a persistent volume. |
+| `OPENTRACE_MEMORY_MB` | 75% of the container limit, else `256` | Memory budget. Every cache, concurrency limit and the Go memory limit are derived from it — the one knob to turn on a bigger box |
 | `OPENTRACE_API_KEY` | _(auto-generated)_ | Bearer token for SDK log ingestion |
 | `OPENTRACE_MAX_QUERY_ROWS` | `500` | Max rows returned from SQL queries |
 | `OPENTRACE_STATEMENT_TIMEOUT_MS` | `5000` | SQL query timeout in milliseconds |

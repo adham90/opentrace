@@ -18,7 +18,6 @@ type Stores struct {
 	HealthCheckStore HealthCheckStore
 	AgentNoteStore   AgentNoteStore
 	ErrorImpactStore ErrorImpactStore
-	TraceStore       TraceStore
 	CodeEntityStore  CodeEntityStore
 	DeployStore      DeployStore
 }

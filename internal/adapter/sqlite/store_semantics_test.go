@@ -269,69 +269,6 @@ func TestErrorGroupStore_BlanketResolveOnlyLogsTransitions(t *testing.T) {
 	}
 }
 
-// TestTraceStore_DurationUsesSpanTimestamps covers duration_ms being computed
-// from ingestion wall-clock: spans stamped 50ms apart but shipped 30s late used
-// to produce a ~30s trace.
-func TestTraceStore_DurationUsesSpanTimestamps(t *testing.T) {
-	db := setupTestDB(t)
-	ts := NewTraceStore(db)
-	ctx := context.Background()
-
-	// Truncated to a second because RFC3339 storage is second-granular: the
-	// first span then lands exactly on the stored first_seen_at.
-	const shippingLag = 30 * time.Second
-	base := time.Now().UTC().Add(-shippingLag).Truncate(time.Second)
-
-	for _, offset := range []time.Duration{0, 50 * time.Millisecond} {
-		if err := ts.UpsertTraceStatus(ctx, "trace-1", store.LogEntry{
-			Level:     "info",
-			Service:   "api",
-			SpanID:    fmt.Sprintf("span-%d", offset),
-			Timestamp: base.Add(offset),
-		}); err != nil {
-			t.Fatalf("UpsertTraceStatus: %v", err)
-		}
-	}
-
-	status, err := ts.GetTraceStatus(ctx, "trace-1")
-	if err != nil {
-		t.Fatalf("GetTraceStatus: %v", err)
-	}
-	if status.DurationMs != 50 {
-		t.Errorf("duration_ms = %v, want 50 for two spans 50ms apart shipped %s late — ingestion lag must not leak into the duration",
-			status.DurationMs, shippingLag)
-	}
-}
-
-// TestTraceStore_DurationSpansOutOfOrderEvents keeps the fix honest: a real
-// multi-second span gap must still be measured.
-func TestTraceStore_DurationSpansOutOfOrderEvents(t *testing.T) {
-	db := setupTestDB(t)
-	ts := NewTraceStore(db)
-	ctx := context.Background()
-
-	base := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
-	offsets := []time.Duration{5 * time.Second, 0, 2 * time.Second}
-	for i, offset := range offsets {
-		if err := ts.UpsertTraceStatus(ctx, "trace-2", store.LogEntry{
-			Level:     "info",
-			Service:   "api",
-			SpanID:    fmt.Sprintf("span-%d", i),
-			Timestamp: base.Add(offset),
-		}); err != nil {
-			t.Fatalf("UpsertTraceStatus: %v", err)
-		}
-	}
-
-	status, err := ts.GetTraceStatus(ctx, "trace-2")
-	if err != nil {
-		t.Fatalf("GetTraceStatus: %v", err)
-	}
-	if status.DurationMs != 5000 {
-		t.Errorf("duration_ms = %v, want 5000 (earliest to latest span)", status.DurationMs)
-	}
-}
-
 // TestUserStore_ConcurrentDemotesKeepAnAdmin covers the last-admin TOCTOU: the
 // check and the write now share a transaction, so two concurrent demotes of the
 // final two admins cannot both succeed.

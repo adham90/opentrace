@@ -153,7 +153,6 @@ func (s *Server) mcpDeps() mcpserver.Deps {
 			HealthCheckStore: s.healthCheckStore,
 			AgentNoteStore:   s.agentNoteStore,
 			ErrorImpactStore: s.errorImpactStore,
-			TraceStore:       s.traceStore,
 			CodeEntityStore:  s.codeEntityStore,
 			DeployStore:      s.deployStore,
 		},

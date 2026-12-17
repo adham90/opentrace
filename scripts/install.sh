@@ -3,11 +3,15 @@ set -euo pipefail
 
 # OpenTrace Server Installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/adham90/opentrace/main/scripts/install.sh | bash
+#
+# Keep the data on an attached block volume (Hetzner Volume, DigitalOcean
+# Volume, EBS) so it outlives the server:
+#   curl -fsSL .../install.sh | OPENTRACE_DATA_DIR=/mnt/opentrace-data bash
 
 REPO="adham90/opentrace"
 BINARY_NAME="opentrace"
 INSTALL_DIR="/usr/local/bin"
-DATA_DIR="/var/lib/opentrace"
+DATA_DIR="${OPENTRACE_DATA_DIR:-/var/lib/opentrace}"
 SERVICE_NAME="opentrace"
 
 echo ""
@@ -108,6 +112,14 @@ fi
 
 OPENTRACE_DATA_DIR="${DATA_DIR}" "${INSTALL_DIR}/${BINARY_NAME}" init 2>/dev/null || true
 
+# Data on the server's own root disk is lost when the server is destroyed.
+DATA_ON_ROOT_DISK=0
+if [ "$OS" = "linux" ] && command -v df &>/dev/null; then
+  if [ "$(df --output=source "${DATA_DIR}" 2>/dev/null | tail -1)" = "$(df --output=source / 2>/dev/null | tail -1)" ]; then
+    DATA_ON_ROOT_DISK=1
+  fi
+fi
+
 # ── Ask for domain (optional, for Caddy HTTPS) ──────────────
 
 DOMAIN=""
@@ -177,6 +189,7 @@ if [ "$OS" = "linux" ] && command -v systemctl &>/dev/null; then
   SERVICE_CONTENT="[Unit]
 Description=OpenTrace Server
 After=network.target
+RequiresMountsFor=${DATA_DIR}
 
 [Service]
 Type=simple
@@ -236,6 +249,16 @@ echo "    curl -s ${CONNECT_URL}/connect | bash"
 echo ""
 echo "  First connection creates your admin account."
 echo "  No client install needed — just curl."
+echo ""
+echo "  Data directory: ${DATA_DIR}"
+if [ "$DATA_ON_ROOT_DISK" = "1" ]; then
+  echo ""
+  echo "  WARNING: the data directory is on this server's own disk, so the"
+  echo "  logs are lost if the server is destroyed. Attach a block volume"
+  echo "  (Hetzner Volume, DigitalOcean Volume, EBS), mount it, and re-run:"
+  echo ""
+  echo "    curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | OPENTRACE_DATA_DIR=/mnt/<volume> bash"
+fi
 echo ""
 echo "============================================"
 echo ""

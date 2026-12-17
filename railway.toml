@@ -1,3 +1,6 @@
+# Railway containers have no persistent disk unless you attach a Volume. In the
+# service settings, add a Volume mounted at /data (OPENTRACE_DATA_DIR in the
+# Dockerfile); without it every redeploy starts with an empty database.
 [build]
 dockerfilePath = "Dockerfile"
 

@@ -58,8 +58,9 @@ type Config struct {
 	// environments.
 	DefaultEnv string
 
-	// Performance contains the process-wide resource budgets selected by
-	// OPENTRACE_RESOURCE_PROFILE and any explicit per-budget overrides.
+	// Performance contains the process-wide resource budgets, derived from
+	// OPENTRACE_MEMORY_MB (or a preset OPENTRACE_RESOURCE_PROFILE) plus any
+	// explicit per-budget overrides.
 	Performance PerformanceConfig
 }
 

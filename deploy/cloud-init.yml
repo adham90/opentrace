@@ -20,7 +20,7 @@ write_files:
     permissions: "0600"
     content: |
       OPENTRACE_LISTEN_ADDR=:8080
-      OPENTRACE_DATA_DIR=/opt/opentrace/data
+      OPENTRACE_DATA_DIR=/data
       OPENTRACE_API_KEY=${APP_API_KEY}
       OPENTRACE_MAX_QUERY_ROWS=500
       OPENTRACE_STATEMENT_TIMEOUT_MS=5000
@@ -33,7 +33,7 @@ write_files:
           ports:
             - "8080:8080"
           volumes:
-            - /opt/opentrace/data:/data
+            - ${DATA_DIR}:/data
           env_file: /opt/opentrace/.env
           restart: unless-stopped
           labels:
@@ -55,6 +55,10 @@ write_files:
       Description=OpenTrace
       After=network.target docker.service
       Requires=docker.service
+      # The data lives on a Hetzner Volume, not the server disk, so it survives
+      # the server being destroyed. Never start against the bare mount point:
+      # that would write a fresh, empty database onto the server disk.
+      RequiresMountsFor=${DATA_DIR}
 
       [Service]
       Type=oneshot
@@ -70,10 +74,11 @@ write_files:
     content: |
       [Unit]
       Description=OpenTrace SQLite Backup
+      RequiresMountsFor=${DATA_DIR}
 
       [Service]
       Type=oneshot
-      ExecStart=/usr/bin/sqlite3 /opt/opentrace/data/opentrace.db ".backup /opt/opentrace/backups/opentrace-backup.db"
+      ExecStart=/usr/bin/sqlite3 ${DATA_DIR}/opentrace.db ".backup ${DATA_DIR}/backups/opentrace-backup.db"
 
   - path: /etc/systemd/system/opentrace-backup.timer
     content: |
@@ -99,8 +104,8 @@ runcmd:
   - apt-get install -y caddy
   - systemctl enable caddy
 
-  # Create data and backup directories
-  - mkdir -p /opt/opentrace/data /opt/opentrace/backups
+  # Data and backups live on the attached volume
+  - mkdir -p ${DATA_DIR}/backups
 
   # Start services
   - systemctl daemon-reload

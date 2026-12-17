@@ -8,15 +8,40 @@ import (
 )
 
 const (
+	ResourceProfileAuto     = "auto"
 	ResourceProfileBalanced = "balanced"
 	ResourceProfileTiny     = "tiny"
+
+	// defaultMemoryMB is the budget when neither OPENTRACE_MEMORY_MB nor a
+	// container memory limit says otherwise. It keeps a default install
+	// comfortable on the smallest VMs.
+	defaultMemoryMB = 256
+	// minMemoryMB is the smallest budget the derived caches stay sane at.
+	minMemoryMB = 64
+	// containerMemoryShare is the fraction of a detected container limit
+	// OpenTrace budgets for itself, leaving headroom for the runtime and
+	// the page cache before the kernel OOM-kills the process.
+	containerMemoryShare = 0.75
+	// largeMemoryMB is the budget from which full-size seal chunks and WAL
+	// body compression are worth their memory and CPU.
+	largeMemoryMB = 512
 )
+
+// cgroupMemoryFiles are where cgroup v2 and v1 publish a container's memory
+// limit.
+var cgroupMemoryFiles = []string{
+	"/sys/fs/cgroup/memory.max",
+	"/sys/fs/cgroup/memory/memory.limit_in_bytes",
+}
 
 // PerformanceConfig is one coherent memory/concurrency budget. Keeping these
 // values together prevents independent caches from each assuming they own most
 // of a small VM.
 type PerformanceConfig struct {
-	Profile              string
+	Profile string
+	// MemoryMB is the budget the auto profile derived everything from; zero
+	// for the fixed presets.
+	MemoryMB             int
 	GOMAXPROCS           int
 	MemoryLimitMB        int
 	ColumnCacheMB        int
@@ -94,16 +119,92 @@ func tinyPerformanceConfig(devMode bool) PerformanceConfig {
 	}
 }
 
+// memoryPerformanceConfig derives every budget from one memory figure, so a
+// single OPENTRACE_MEMORY_MB is enough to size the process. The Go memory limit
+// is set to the whole budget; the caches together take about half of it, and
+// the rest is working memory for ingest, queries and the seal.
+func memoryPerformanceConfig(memoryMB int, devMode bool) PerformanceConfig {
+	memoryMB = max(memoryMB, minMemoryMB)
+	large := memoryMB >= largeMemoryMB
+	sealChunk := 8192
+	if large {
+		sealChunk = 50000
+	}
+	return PerformanceConfig{
+		Profile:              ResourceProfileAuto,
+		MemoryMB:             memoryMB,
+		MemoryLimitMB:        memoryMB,
+		ColumnCacheMB:        memoryMB / 8,
+		WALCacheMB:           memoryMB / 8,
+		IndexCacheMB:         memoryMB / 16,
+		SQLiteCacheMB:        memoryMB / 16,
+		SQLiteMmapMB:         min(memoryMB/16, 64),
+		SearchConcurrency:    clamp(memoryMB/128, 1, 8),
+		MaxConcurrentQueries: clamp(memoryMB/64, 2, 8),
+		SealChunkEntries:     sealChunk,
+		MaxScanRows:          clamp(memoryMB*1000, 50000, 500000),
+		IngestRatePerMinute:  600000,
+		IngestInFlightMB:     clamp(memoryMB/8, 10, 64),
+		PostprocessWorkers:   clamp(memoryMB/256, 1, 2),
+		PostprocessQueue:     clamp(memoryMB/4, 32, 128),
+		AccessLog:            devMode,
+		WALCompressBody:      large,
+	}
+}
+
+func clamp(v, lo, hi int) int {
+	return min(max(v, lo), hi)
+}
+
+// autoMemoryMB picks the budget: OPENTRACE_MEMORY_MB, else a share of the
+// container's memory limit, else defaultMemoryMB.
+func autoMemoryMB() (int, error) {
+	if raw := os.Getenv("OPENTRACE_MEMORY_MB"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < minMemoryMB || v > 1<<20 {
+			return 0, fmt.Errorf("invalid value for OPENTRACE_MEMORY_MB: %q (want an integer from %d to %d)", raw, minMemoryMB, 1<<20)
+		}
+		return v, nil
+	}
+	if limit := containerMemoryMB(); limit > 0 {
+		return max(int(float64(limit)*containerMemoryShare), minMemoryMB), nil
+	}
+	return defaultMemoryMB, nil
+}
+
+// containerMemoryMB returns the cgroup memory limit in MB, or 0 when there is
+// none (bare metal, a VM, or an unlimited container).
+func containerMemoryMB() int {
+	for _, path := range cgroupMemoryFiles {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		bytes, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil || bytes <= 0 || bytes >= 1<<50 {
+			return 0
+		}
+		return int(bytes >> 20)
+	}
+	return 0
+}
+
 func loadPerformanceConfig(devMode bool) (PerformanceConfig, error) {
-	profile := strings.ToLower(envOrDefault("OPENTRACE_RESOURCE_PROFILE", ResourceProfileBalanced))
+	profile := strings.ToLower(envOrDefault("OPENTRACE_RESOURCE_PROFILE", ResourceProfileAuto))
 	var cfg PerformanceConfig
 	switch profile {
+	case ResourceProfileAuto:
+		memoryMB, err := autoMemoryMB()
+		if err != nil {
+			return PerformanceConfig{}, err
+		}
+		cfg = memoryPerformanceConfig(memoryMB, devMode)
 	case ResourceProfileBalanced:
 		cfg = balancedPerformanceConfig(devMode)
 	case ResourceProfileTiny:
 		cfg = tinyPerformanceConfig(devMode)
 	default:
-		return PerformanceConfig{}, fmt.Errorf("invalid value for OPENTRACE_RESOURCE_PROFILE: %q (want balanced or tiny)", profile)
+		return PerformanceConfig{}, fmt.Errorf("invalid value for OPENTRACE_RESOURCE_PROFILE: %q (want auto, balanced or tiny)", profile)
 	}
 
 	intOverrides := []struct {

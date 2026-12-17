@@ -57,6 +57,10 @@ type walCacheFile struct {
 	offset  int64 // bytes of f already parsed into entries
 	entries []chunk.Entry
 	bytes   int64
+	// overBudget marks a file whose parse outgrew the budget. It is streamed
+	// from then on without another parse attempt; the mark lives exactly as
+	// long as this file identity, so the next hour's WAL starts cacheable.
+	overBudget bool
 }
 
 func newWALCache() *walCache {
@@ -113,6 +117,9 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 		c.files[path] = cf
 		c.evictDeletedLocked(path)
 	}
+	if cf.overBudget {
+		return nil, false
+	}
 
 	// Decide against the budget *before* parsing, not after. Checking only the
 	// parsed result meant a 90MB hour was still read into one slice on every
@@ -123,34 +130,53 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 	// a floor: anything it admits is still re-checked below.
 	if size, err := cf.f.Stat(); err == nil {
 		if pending := size.Size() - cf.offset; c.used+pending > WALCacheBytes {
-			c.removeLocked(path)
+			c.dropOverBudgetLocked(cf)
 			return nil, false
 		}
 	}
 
-	// Parse only what was appended since the last read.
+	// Parse only what was appended since the last read, and stop the moment
+	// the budget is crossed. On-disk size is only a floor (the in-memory form
+	// is several times larger), so the check has to happen while parsing:
+	// parsing the whole file first meant every query over a busy hour
+	// materialized hundreds of MB just to find out it would not be kept.
 	if _, err := cf.f.Seek(cf.offset, io.SeekStart); err != nil {
 		c.removeLocked(path)
 		return nil, false
 	}
-	added, consumed, err := wal.ReadEntriesFrom(bufio.NewReaderSize(cf.f, walReadBufferBytes))
-	if err != nil {
+	sc := wal.NewScanner(bufio.NewReaderSize(cf.f, walReadBufferBytes))
+	for {
+		var e chunk.Entry
+		if !sc.Next(&e) {
+			break
+		}
+		size := entryMemoryBytes(&e)
+		if len(cf.entries) >= WALCacheMaxEntries || c.used+size > WALCacheBytes {
+			c.dropOverBudgetLocked(cf)
+			return nil, false
+		}
+		cf.entries = append(cf.entries, e)
+		cf.bytes += size
+		c.used += size
+	}
+	if err := sc.Err(); err != nil {
 		slog.Warn("query: WAL had a torn tail; using parsed entries",
-			"error", err, "wal", filepath.Base(path), "parsed", len(cf.entries)+len(added))
+			"error", err, "wal", filepath.Base(path), "parsed", len(cf.entries))
 	}
-	cf.offset += consumed
-	cf.entries = append(cf.entries, added...)
-	addedBytes := entriesMemoryBytes(added)
-	cf.bytes += addedBytes
-	c.used += addedBytes
-
-	if len(cf.entries) > WALCacheMaxEntries || c.used > WALCacheBytes {
-		// Past the budget: drop what was accumulated and let the caller stream.
-		// Returning the oversized slice here is what made the budget advisory.
-		c.removeLocked(path)
-		return nil, false
-	}
+	cf.offset += sc.Consumed()
 	return cf.entries, true
+}
+
+// dropOverBudgetLocked releases a file's parsed entries and marks it to be
+// streamed for the rest of its life. Caller holds c.mu.
+func (c *walCache) dropOverBudgetLocked(cf *walCacheFile) {
+	c.used -= cf.bytes
+	if c.used < 0 {
+		c.used = 0
+	}
+	cf.entries = nil
+	cf.bytes = 0
+	cf.overBudget = true
 }
 
 // streamWALFile walks a WAL a record at a time, reusing one entry. Scanner

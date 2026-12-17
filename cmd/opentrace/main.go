@@ -156,6 +156,7 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("creating data directory: %w", err)
 	}
+	slog.Info("data directory", "path", cfg.DataDir)
 
 	// Open SQLite database
 	bunDB, err := dbstore.OpenSQLiteWithOptions(cfg.DatabasePath(), dbstore.SQLiteOptions{
@@ -227,6 +228,7 @@ func applyPerformanceConfig(perf config.PerformanceConfig) {
 	logwal.CompressBodies = perf.WALCompressBody
 	slog.Info("runtime resource profile configured",
 		"profile", perf.Profile,
+		"memory_mb", perf.MemoryMB,
 		"gomaxprocs", runtime.GOMAXPROCS(0),
 		"memory_limit_mb", perf.MemoryLimitMB,
 		"column_cache_mb", perf.ColumnCacheMB,
@@ -555,7 +557,6 @@ func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue,
 	// Register recurring schedules
 	jobScheduler.Add(jobs.Schedule{Name: "session-cleanup", JobType: "cleanup:sessions", Interval: 15 * time.Minute})
 	jobScheduler.Add(jobs.Schedule{Name: "stale-servers", JobType: "cleanup:stale_servers", Interval: 60 * time.Second})
-	jobScheduler.Add(jobs.Schedule{Name: "stale-traces", JobType: "cleanup:stale_traces", Interval: 60 * time.Second})
 	jobScheduler.Add(jobs.Schedule{Name: "data-retention", JobType: "retention:prune", Interval: 1 * time.Hour})
 	jobScheduler.Add(jobs.Schedule{Name: "jobs-retention", JobType: "retention:jobs", Interval: 6 * time.Hour})
 	jobScheduler.Add(jobs.Schedule{Name: "aggregation", JobType: "aggregate:all", Interval: 5 * time.Minute})
@@ -980,6 +981,11 @@ type unixIngestServer struct {
 	path     string
 	wg       sync.WaitGroup
 	sem      chan struct{}
+	// acceptDone closes when the accept loop exits. WaitInFlight waits for it
+	// before wg.Wait: a wg.Add racing a Wait on a zero counter is a misuse of
+	// WaitGroup, and the loop can still be between Accept and Add when the
+	// listener closes.
+	acceptDone chan struct{}
 
 	closeOnce sync.Once
 }
@@ -1004,6 +1010,7 @@ func (s *unixIngestServer) WaitInFlight(ctx context.Context) {
 	}
 	done := make(chan struct{})
 	go func() {
+		<-s.acceptDone
 		s.wg.Wait()
 		close(done)
 	}()
@@ -1062,9 +1069,12 @@ func startUnixSocketListener(socketPath string, handler *ingest.Handler) (*unixI
 		listener: listener,
 		path:     socketPath,
 		sem:      make(chan struct{}, maxUnixConns),
+
+		acceptDone: make(chan struct{}),
 	}
 
 	go func() {
+		defer close(s.acceptDone)
 		for {
 			conn, err := listener.Accept()
 			if err != nil {

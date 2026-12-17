@@ -177,8 +177,8 @@ cat > .mcp.json << MCPEOF
 {
   "mcpServers": {
     "opentrace": {
-      "type": "sse",
-      "url": "${SERVER}/mcp-sse",
+      "type": "http",
+      "url": "${SERVER}/mcp",
       "headers": {
         "Authorization": "Bearer ${TOKEN}"
       }
@@ -188,6 +188,23 @@ cat > .mcp.json << MCPEOF
 MCPEOF
 
 echo "  ✓ .mcp.json created"
+
+# Let Claude Code call the read-only tool without asking each time. Only the
+# read tool is pre-approved; anything that changes state still prompts.
+if [ ! -f .claude/settings.local.json ]; then
+  mkdir -p .claude
+  cat > .claude/settings.local.json << SETTINGSEOF
+{
+  "permissions": {
+    "allow": ["mcp__opentrace__opentrace_read"]
+  }
+}
+SETTINGSEOF
+  echo "  ✓ read-only OpenTrace tool pre-approved in .claude/settings.local.json"
+else
+  echo "  To skip approval prompts for read-only lookups, add this to .claude/settings.local.json:"
+  echo '    "permissions": { "allow": ["mcp__opentrace__opentrace_read"] }'
+fi
 
 # Add to .gitignore
 if [ -d .git ]; then

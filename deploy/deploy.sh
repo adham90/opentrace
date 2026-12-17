@@ -22,6 +22,7 @@ LOCATION="fsn1"           # Falkenstein, Germany
 DOMAIN=""
 APP_API_KEY=""
 SSH_KEY=""
+VOLUME_SIZE="10"          # GB; Hetzner Volumes cost ~€0.044/GB/month
 
 usage() {
   cat <<EOF
@@ -36,6 +37,7 @@ Optional:
   --location <loc>               Hetzner location: fsn1, nbg1, hel1 (default: fsn1)
   --app-api-key <key>            Bearer token to protect the API (auto-generated if empty)
   --ssh-key <name>               SSH key name in Hetzner (uses first available if empty)
+  --volume-size <gb>             Size of the data volume in GB (default: 10)
   --help                         Show this help
 
 Examples:
@@ -54,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --server-type)        SERVER_TYPE="$2"; shift 2 ;;
     --location)           LOCATION="$2"; shift 2 ;;
     --ssh-key)            SSH_KEY="$2"; shift 2 ;;
+    --volume-size)        VOLUME_SIZE="$2"; shift 2 ;;
     --help)               usage ;;
     *) echo "Unknown option: $1"; usage ;;
   esac
@@ -71,8 +74,26 @@ if ! command -v hcloud &>/dev/null; then
   exit 1
 fi
 
-# Auto-generate app API key if not provided
-if [[ -z "$APP_API_KEY" ]]; then
+# ─── Data volume ───
+# Logs and the database live on a Hetzner Volume, not on the server's own disk.
+# Destroying the server leaves the volume (and every log) intact, and running
+# this script again with the same --server-name reattaches it.
+VOLUME_NAME="${SERVER_NAME}-data"
+if hcloud volume describe "$VOLUME_NAME" >/dev/null 2>&1; then
+  VOLUME_REUSED=1
+  echo "Reusing existing volume $VOLUME_NAME (your previous data comes back)"
+else
+  VOLUME_REUSED=0
+  echo "Creating ${VOLUME_SIZE}GB volume $VOLUME_NAME in $LOCATION..."
+  hcloud volume create --name "$VOLUME_NAME" --size "$VOLUME_SIZE" --location "$LOCATION" --format ext4 >/dev/null
+fi
+VOLUME_ID="$(hcloud volume describe "$VOLUME_NAME" -o format='{{.ID}}')"
+DATA_DIR="/mnt/HC_Volume_${VOLUME_ID}"
+
+# The API key is stored in the database on the volume. On a fresh volume we
+# generate one; on a reused volume we keep the stored key unless one is given,
+# so SDKs already configured keep working.
+if [[ -z "$APP_API_KEY" && "$VOLUME_REUSED" == "0" ]]; then
   APP_API_KEY="$(openssl rand -hex 32)"
   echo "Generated API key: $APP_API_KEY"
   echo "(save this — you'll need it to access the API)"
@@ -92,7 +113,12 @@ fi
 # ─── Generate cloud-init from template ───
 CLOUD_INIT=$(cat "$SCRIPT_DIR/cloud-init.yml")
 CLOUD_INIT="${CLOUD_INIT//\$\{DOMAIN\}/$DOMAIN}"
-CLOUD_INIT="${CLOUD_INIT//\$\{APP_API_KEY\}/$APP_API_KEY}"
+if [[ -n "$APP_API_KEY" ]]; then
+  CLOUD_INIT="${CLOUD_INIT//\$\{APP_API_KEY\}/$APP_API_KEY}"
+else
+  CLOUD_INIT="$(printf '%s\n' "$CLOUD_INIT" | grep -v 'OPENTRACE_API_KEY=')"
+fi
+CLOUD_INIT="${CLOUD_INIT//\$\{DATA_DIR\}/$DATA_DIR}"
 
 TMPFILE=$(mktemp)
 echo "$CLOUD_INIT" > "$TMPFILE"
@@ -113,6 +139,8 @@ hcloud server create \
   --image "$IMAGE" \
   --location "$LOCATION" \
   --ssh-key "$SSH_KEY" \
+  --volume "$VOLUME_NAME" \
+  --automount \
   --user-data-from-file "$TMPFILE"
 
 rm -f "$TMPFILE"
@@ -127,6 +155,7 @@ echo ""
 echo "  IP Address:  $SERVER_IP"
 echo "  Domain:      $DOMAIN"
 echo "  SSH:         ssh root@$SERVER_IP"
+echo "  Data volume: $VOLUME_NAME (mounted at $DATA_DIR, survives server deletion)"
 echo ""
 echo "  Next steps:"
 echo "  1. Point DNS A record for $DOMAIN -> $SERVER_IP"
@@ -136,5 +165,9 @@ echo ""
 echo "  Monitor setup progress:"
 echo "    ssh root@$SERVER_IP tail -f /var/log/cloud-init-output.log"
 echo ""
-echo "  API Key:     $APP_API_KEY"
+if [[ -n "$APP_API_KEY" ]]; then
+  echo "  API Key:     $APP_API_KEY"
+else
+  echo "  API Key:     unchanged (stored on the reused volume)"
+fi
 echo "================================================"

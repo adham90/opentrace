@@ -61,7 +61,6 @@ type Server struct {
 	healthCheckStore    store.HealthCheckStore
 	agentNoteStore      store.AgentNoteStore
 	errorImpactStore    store.ErrorImpactStore
-	traceStore          store.TraceStore
 	codeEntityStore     store.CodeEntityStore
 	deployStore         store.DeployStore
 	reliabilityProvider ReliabilityProvider
@@ -156,7 +155,6 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 		healthCheckStore:    deps.Stores.HealthCheckStore,
 		agentNoteStore:      deps.Stores.AgentNoteStore,
 		errorImpactStore:    deps.Stores.ErrorImpactStore,
-		traceStore:          deps.Stores.TraceStore,
 		codeEntityStore:     deps.Stores.CodeEntityStore,
 		deployStore:         deps.Stores.DeployStore,
 		reliabilityProvider: deps.ReliabilityProvider,
@@ -182,7 +180,6 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 		ErrorGroupStore:  deps.Stores.ErrorGroupStore,
 		ErrorImpactStore: deps.Stores.ErrorImpactStore,
 		CodeEntityStore:  deps.Stores.CodeEntityStore,
-		TraceStore:       deps.Stores.TraceStore,
 		DeployStore:      deps.Stores.DeployStore,
 		DSStore:          deps.Stores.DSStore,
 		Registry:         deps.Registry,

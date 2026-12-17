@@ -18,6 +18,8 @@ import (
 // It tells the agent how to use OpenTrace tools effectively.
 const mcpInstructions = `OpenTrace is a self-hosted observability engine. You have tools for logs, errors, database introspection, alerts, code intelligence, deep capture, and more.
 
+Use opentrace_read for every lookup: it never changes anything, so it can run without approval. Use opentrace (same arguments) only for actions that change state: resolving or ignoring errors, creating or deleting watches and health checks, connector changes, admin operations.
+
 ## Where to start
 
 - Investigating issues → overview(action: "diagnose")
@@ -169,6 +171,9 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 	// Wrap the gateway handler with metrics (tool name = "opentrace").
 	gatewayHandler = wrapWithMetrics("opentrace", gatewayHandler)
 	s.AddTool(gatewayTool, gatewayHandler)
+
+	// The read-only twin, which clients can auto-approve.
+	s.AddTool(gw.ReadTool(), wrapWithMetrics(ReadToolName, gw.ReadHandler()))
 
 	// Register MCP resources
 	addResources(s, deps)

@@ -81,6 +81,79 @@ func (g *Gateway) Tool() *mcp.Tool {
 	}
 }
 
+// ReadToolName is the read-only twin of the gateway tool. Clients can approve
+// it once and let the agent investigate freely, because it refuses every
+// action in mutatingActions.
+const ReadToolName = "opentrace_read"
+
+// mutatingActions lists, per tool, the actions that change state: they resolve
+// or silence errors, create or delete monitoring, reconfigure the instance, or
+// touch the user's database. The read tool refuses them. overview "notes" is
+// deliberately absent: saving a note only writes the agent's own memory.
+var mutatingActions = map[string][]string{
+	"admin":        {"update_retention", "update_role", "toggle_active", "delete_user"},
+	"connectors":   {"create", "update", "delete", "test"},
+	"database":     {"kill_query"},
+	"deep_capture": {"update_pii_config", "update_retention"},
+	"errors":       {"resolve", "ignore", "reopen"},
+	"healthchecks": {"create", "delete"},
+	"overview":     {"delete_note"},
+	"watches":      {"create", "delete", "dismiss", "acknowledge"},
+}
+
+// IsMutating reports whether tool/action changes state.
+func IsMutating(tool, action string) bool {
+	for _, a := range mutatingActions[tool] {
+		if a == action {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadTool returns the read-only gateway tool. It accepts the same arguments
+// as Tool but only dispatches actions that do not change state.
+func (g *Gateway) ReadTool() *mcp.Tool {
+	closedWorld := false
+	return &mcp.Tool{
+		Name: ReadToolName,
+		Description: `Read-only OpenTrace: logs, errors, requests, traces, users, deploys and database health from production. ` +
+			`Safe to call without asking. Execute: tool=<name> action=<action> params={...}. ` +
+			`Use tool="discover" to list tools and tool="describe" action="<name>" for parameters. ` +
+			`All tools accept "since" (e.g. "1h", "24h", "7d"). Add quiet=true to omit suggestions, detail="brief" for compact output. ` +
+			`Actions that change state (resolve an error, create a watch) are on the "opentrace" tool.`,
+		InputSchema: g.Tool().InputSchema,
+		Annotations: &mcp.ToolAnnotations{
+			ReadOnlyHint:    true,
+			DestructiveHint: &closedWorld,
+			IdempotentHint:  true,
+			OpenWorldHint:   &closedWorld,
+		},
+	}
+}
+
+// ReadHandler dispatches like Handler but refuses mutating actions, pointing
+// the agent at the full tool instead.
+func (g *Gateway) ReadHandler() ToolHandlerFunc {
+	full := g.Handler()
+	return func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		args := GetArguments(request)
+		toolName, _ := args["tool"].(string)
+		action, _ := args["action"].(string)
+		if action == "" {
+			if params, ok := args["params"].(map[string]any); ok {
+				action, _ = params["action"].(string)
+			}
+		}
+		if IsMutating(toolName, action) {
+			return NewToolResultError(fmt.Sprintf(
+				"%s(action: %q) changes state, so %s does not run it. Call the \"opentrace\" tool with the same arguments.",
+				toolName, action, ReadToolName)), nil
+		}
+		return full(ctx, request)
+	}
+}
+
 // anyDestructive reports whether any registered tool exposes a destructive
 // action. A gateway with nothing registered is not destructive.
 func (g *Gateway) anyDestructive() bool {

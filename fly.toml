@@ -8,6 +8,9 @@ primary_region = "fra"
 
 [env]
   OPENTRACE_DATA_DIR = "/data"
+  # Fly VMs report no container memory limit, so size the process explicitly:
+  # three quarters of the 1GB VM below.
+  OPENTRACE_MEMORY_MB = "768"
   OPENTRACE_LISTEN_ADDR = ":8080"
 
 [http_service]

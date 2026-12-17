@@ -48,7 +48,6 @@ type Handler struct {
 	ErrorGroupStore  store.ErrorGroupStore
 	ErrorImpactStore store.ErrorImpactStore
 	CodeEntityStore  store.CodeEntityStore
-	TraceStore       store.TraceStore
 	DeployStore      store.DeployStore
 	DSStore          store.DataSourceStore
 	Registry         *connector.Registry
@@ -558,23 +557,6 @@ func (h *Handler) processAfterInsert(entries []store.LogEntry) {
 			for _, deploy := range deploys {
 				if err := h.DeployStore.Record(ctx, deploy); err != nil {
 					slog.Warn("recording deploy marker failed", "error", err, "commit", deploy.CommitHash)
-				}
-			}
-		}
-	}
-
-	// Update distributed trace reassembly status.
-	if h.TraceStore != nil {
-		if batch, ok := h.TraceStore.(interface {
-			UpsertTraceStatusBatch(context.Context, []store.LogEntry) error
-		}); ok {
-			if err := batch.UpsertTraceStatusBatch(ctx, entries); err != nil {
-				slog.Warn("batching trace status updates failed", "error", err, "entries", len(entries))
-			}
-		} else {
-			for _, e := range entries {
-				if e.TraceID != "" {
-					_ = h.TraceStore.UpsertTraceStatus(ctx, e.TraceID, e)
 				}
 			}
 		}

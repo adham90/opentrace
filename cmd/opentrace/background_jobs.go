@@ -23,7 +23,6 @@ import (
 func registerBackgroundJobs(w *jobs.Worker, deps *server.Deps) {
 	w.Register("cleanup:sessions", handleSessionCleanup(deps.SessionStore))
 	w.Register("cleanup:stale_servers", handleStaleServerCleanup(deps.ServerStore))
-	w.Register("cleanup:stale_traces", handleStaleTraceCleanup(deps.TraceStore))
 	w.Register("retention:prune", retentionPruneHandler(deps))
 	w.Register("aggregate:all", aggregationHandler(deps))
 }
@@ -52,24 +51,6 @@ func handleStaleServerCleanup(serverStore store.ServerStore) jobs.HandlerFunc {
 		}
 		if n > 0 {
 			slog.Info("marked stale servers offline", "count", n)
-		}
-		return nil
-	}
-}
-
-// handleStaleTraceCleanup returns a job handler that marks incomplete traces
-// as timed out when no new spans arrive within the threshold.
-func handleStaleTraceCleanup(traceStore store.TraceStore) jobs.HandlerFunc {
-	return func(ctx context.Context, _ json.RawMessage) error {
-		if traceStore == nil {
-			return nil
-		}
-		n, err := traceStore.MarkStaleTraces(ctx, 30*time.Second)
-		if err != nil {
-			return fmt.Errorf("stale trace cleanup: %w", err)
-		}
-		if n > 0 {
-			slog.Info("marked stale traces as timeout", "count", n)
 		}
 		return nil
 	}
