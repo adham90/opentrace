@@ -37,6 +37,9 @@ func searchWALsTop(c *walCache, paths []walSource, params SearchParams, limit in
 	return h.entries, total
 }
 
+// initialCappedMatches is the starting capacity of searchWALsCapped's result.
+const initialCappedMatches = 256
+
 // searchWALsCapped returns matches for internal aggregate paths that walk every
 // row, stopping once limit have been collected. Paginated Search uses
 // searchWALsTop above.
@@ -48,7 +51,10 @@ func searchWALsCapped(c *walCache, paths []walSource, params SearchParams, limit
 	if limit <= 0 {
 		return nil
 	}
-	matches := make([]chunk.Entry, 0, min(limit, 4096))
+	// Start small and grow as matches arrive: preallocating for 4096
+	// 600-byte rows cost 2.6MB on every call, almost always for a handful of
+	// matches, and the watch evaluator makes these calls on every ingest batch.
+	matches := make([]chunk.Entry, 0, min(limit, initialCappedMatches))
 	forEachWALEntry(c, paths, func(e *chunk.Entry) bool {
 		if matchesParams(e, params) {
 			matches = append(matches, *e)

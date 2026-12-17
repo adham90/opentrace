@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -24,6 +25,9 @@ type Store struct {
 	pipeline *ingest.Pipeline
 
 	sealMu sync.Mutex // prevent concurrent seals
+	// sealReader is the progressive seal's WAL read-ahead buffer, reused
+	// across seals. Guarded by sealMu.
+	sealReader *bufio.Reader
 
 	// pendingMu guards pendingSeals and serializes it with segment
 	// registration, so a query never observes a rotated hour as absent from

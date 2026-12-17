@@ -120,7 +120,14 @@ func (s *Store) extendLive(ls *liveSegment, limit int64, avail, chunkRows int, f
 	if limit >= 0 {
 		r = io.LimitReader(f, limit-ls.offset)
 	}
-	sc := wal.NewScanner(bufio.NewReaderSize(r, walReadBufferBytes))
+	// Progressive sealing scans the WAL every few seconds under load; reuse
+	// one read-ahead buffer rather than allocating 256KB each time.
+	if s.sealReader == nil {
+		s.sealReader = bufio.NewReaderSize(nil, walReadBufferBytes)
+	}
+	s.sealReader.Reset(r)
+	defer s.sealReader.Reset(nil)
+	sc := wal.NewScanner(s.sealReader)
 
 	rows, offset := ls.rows, ls.offset
 	var row chunk.Entry
