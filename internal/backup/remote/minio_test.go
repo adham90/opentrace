@@ -15,27 +15,34 @@ import (
 )
 
 // Set these to run the integration test against an already-running
-// S3-compatible server instead of starting MinIO in Docker.
+// S3-compatible server instead of starting one in Docker.
 const (
 	envTestS3Endpoint = "OPENTRACE_TEST_S3_ENDPOINT"
 	envTestS3Key      = "OPENTRACE_TEST_S3_ACCESS_KEY_ID"
 	envTestS3Secret   = "OPENTRACE_TEST_S3_SECRET_ACCESS_KEY"
 )
 
+// The Docker server is Versity Gateway: a small (~37 MB) S3 server that
+// enforces SigV4 and serves the bucket and object calls the client makes.
+// MinIO stopped publishing images to Docker Hub and quay.io, so it can no
+// longer be pulled.
 const (
-	minioImage     = "minio/minio:latest"
-	minioUser      = "opentrace"
-	minioPassword  = "opentrace-secret"
-	minioStartWait = 60 * time.Second
+	s3Image     = "versity/versitygw:v1.12.0"
+	s3Port      = "7070/tcp"
+	s3User      = "opentrace"
+	s3Password  = "opentrace-secret"
+	s3Health    = "/health"
+	s3DataDir   = "/tmp/vgw"
+	s3StartWait = 60 * time.Second
 )
 
-// startMinIO returns a client for a fresh bucket on a real S3 implementation:
-// the server named by OPENTRACE_TEST_S3_ENDPOINT, or a throwaway MinIO
-// container.
-func startMinIO(t *testing.T) *s3.Client {
+// startS3Server returns a client for a fresh bucket on a real S3 implementation:
+// the server named by OPENTRACE_TEST_S3_ENDPOINT, or a throwaway Versity
+// Gateway container.
+func startS3Server(t *testing.T) *s3.Client {
 	t.Helper()
 	if testing.Short() {
-		t.Skip("skipping MinIO integration test in -short mode")
+		t.Skip("skipping S3 integration test in -short mode")
 	}
 	ctx := context.Background()
 	if endpoint := os.Getenv(envTestS3Endpoint); endpoint != "" {
@@ -43,24 +50,24 @@ func startMinIO(t *testing.T) *s3.Client {
 	}
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:        minioImage,
-			Cmd:          []string{"server", "/data"},
-			Env:          map[string]string{"MINIO_ROOT_USER": minioUser, "MINIO_ROOT_PASSWORD": minioPassword},
-			ExposedPorts: []string{"9000/tcp"},
-			WaitingFor:   wait.ForHTTP("/minio/health/live").WithPort("9000/tcp").WithStartupTimeout(minioStartWait),
+			Image:        s3Image,
+			Cmd:          []string{"--health", s3Health, "posix", s3DataDir},
+			Env:          map[string]string{"ROOT_ACCESS_KEY_ID": s3User, "ROOT_SECRET_ACCESS_KEY": s3Password},
+			ExposedPorts: []string{s3Port},
+			WaitingFor:   wait.ForHTTP(s3Health).WithPort(s3Port).WithStartupTimeout(s3StartWait),
 		},
 		Started: true,
 	})
 	if err != nil {
-		t.Fatalf("starting MinIO: %v", err)
+		t.Fatalf("starting S3 server: %v", err)
 	}
 	t.Cleanup(func() { container.Terminate(context.Background()) })
 
-	endpoint, err := container.PortEndpoint(ctx, "9000/tcp", "http")
+	endpoint, err := container.PortEndpoint(ctx, s3Port, "http")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newIntegrationClient(t, endpoint, minioUser, minioPassword)
+	return newIntegrationClient(t, endpoint, s3User, s3Password)
 }
 
 func newIntegrationClient(t *testing.T, endpoint, key, secret string) *s3.Client {
@@ -84,7 +91,7 @@ func newIntegrationClient(t *testing.T, endpoint, key, secret string) *s3.Client
 // against a real S3 implementation, which checks the signer, paging and
 // error handling against something other than our own fake.
 func TestMinIOBackupAndRestore(t *testing.T) {
-	client := startMinIO(t)
+	client := startS3Server(t)
 	env := newTestEnv(t)
 	env.client = client
 	ctx := context.Background()
