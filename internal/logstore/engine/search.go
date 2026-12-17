@@ -347,36 +347,20 @@ func (s *Store) searchChunk(chunkPath, idxPath string, entryCount int, params Se
 		return materializeUntil(cols, matchingRows, filterParams, limit, chunkPath, true), nil
 	}
 
-	// Fill each entry in place at the tail of the result slice: chunk.Entry is
-	// 600 bytes, so allocating one per row and copying it in cost an allocation
-	// and a copy per matching row.
-	entries := make([]chunk.Entry, 0, len(matchingRows))
-	skipped := 0
-	var firstErr error
-	defer func() {
-		if skipped > 0 {
-			// Never silent: a chunk that can't be decoded is missing data, and
-			// the caller is reading the result as the whole answer.
-			slog.Warn("search: skipped unreadable rows", "chunk", filepath.Base(chunkPath), "rows", skipped, "error", firstErr)
-		}
-	}()
-	for _, row := range matchingRows {
-		entries = entries[:len(entries)+1]
-		e := &entries[len(entries)-1]
-		if err := fillEntryFromChunkProjected(cols, row, e, !params.OmitBody); err != nil {
-			skipped++
-			if firstErr == nil {
-				firstErr = err
-			}
-			entries = entries[:len(entries)-1]
-			continue
-		}
-		if !matchesParams(e, filterParams) {
-			entries = entries[:len(entries)-1]
+	entries, err := projectRows(cols, matchingRows, !params.OmitBody)
+	if err != nil {
+		// Never silent: a chunk that can't be decoded is missing data, and the
+		// caller is reading the result as the whole answer.
+		slog.Warn("search: skipped unreadable rows", "chunk", filepath.Base(chunkPath), "rows", len(matchingRows), "error", err)
+		return nil, nil
+	}
+	kept := entries[:0]
+	for i := range entries {
+		if matchesParams(&entries[i], filterParams) {
+			kept = append(kept, entries[i])
 		}
 	}
-
-	return entries, nil
+	return kept, nil
 }
 
 // rowsInTsOrder returns rows sorted by timestamp in the caller's direction, so
@@ -408,30 +392,38 @@ func rowsInTsOrder(c *chunkColumns, rows []int, asc bool) ([]int, error) {
 // materializeUntil reads rows in the given order, keeping those that survive the
 // post-read filters, and stops as soon as it has n of them. rows must already be
 // in the caller's sort order for the result to be the right page.
+//
+// Rows are projected in batches that start at n and double: one batch per
+// survivor would re-run each column's decompression per row, and projecting
+// every candidate up front would build entries the filter then discards.
 func materializeUntil(cols *chunkColumns, rows []int, params SearchParams, n int, chunkPath string, includeBody bool) []chunk.Entry {
 	entries := make([]chunk.Entry, 0, n)
-	skipped := 0
-	var firstErr error
-	for _, row := range rows {
-		if len(entries) == n {
-			break
-		}
-		entries = entries[:len(entries)+1]
-		e := &entries[len(entries)-1]
-		if err := fillEntryFromChunkProjected(cols, row, e, includeBody); err != nil {
-			skipped++
-			if firstErr == nil {
-				firstErr = err
-			}
-			entries = entries[:len(entries)-1]
+	batch := max(n, 1)
+	for len(rows) > 0 && len(entries) < n {
+		take := rows[:min(batch, len(rows))]
+		rows = rows[len(take):]
+		batch *= 2
+
+		sorted := append([]int(nil), take...)
+		sort.Ints(sorted)
+		projected, err := projectRows(cols, sorted, includeBody)
+		if err != nil {
+			slog.Warn("search: skipped unreadable rows", "chunk", filepath.Base(chunkPath), "rows", len(take), "error", err)
 			continue
 		}
-		if !matchesParams(e, params) {
-			entries = entries[:len(entries)-1]
+		at := make(map[int]int, len(sorted))
+		for i, row := range sorted {
+			at[row] = i
 		}
-	}
-	if skipped > 0 {
-		slog.Warn("search: skipped unreadable rows", "chunk", filepath.Base(chunkPath), "rows", skipped, "error", firstErr)
+		for _, row := range take {
+			e := &projected[at[row]]
+			if matchesParams(e, params) {
+				entries = append(entries, *e)
+				if len(entries) == n {
+					break
+				}
+			}
+		}
 	}
 	return entries
 }

@@ -45,7 +45,11 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 		return nil, fmt.Errorf("%w: entry ID %d (row %d of %d)", ErrEntryNotFound, id, row, r.EntryCount)
 	}
 
-	return readEntryFromChunk(newCachedChunkColumns(r, s.columns, chunkPath), row)
+	entries, err := projectRows(newCachedChunkColumns(r, s.columns, chunkPath), []int{row}, true)
+	if err != nil {
+		return nil, err
+	}
+	return &entries[0], nil
 }
 
 func locatePhysicalChunk(meta *SegmentMeta, id int64) (chunkIndex, row int, ok bool) {

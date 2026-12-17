@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"strconv"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
@@ -59,67 +60,243 @@ var entrySparseInts = [...]struct {
 	{"queue_ms", func(e *chunk.Entry) *int { return &e.QueueMs }},
 }
 
-// readEntryFromChunk reads all columns for a single row and assembles an Entry.
-// Any read error (other than an absent column) aborts and is returned, so a
-// corrupt chunk can never masquerade as an entry full of empty fields.
-func readEntryFromChunk(cols *chunkColumns, row int) (*chunk.Entry, error) {
-	e := &chunk.Entry{}
-	if err := fillEntryFromChunk(cols, row, e); err != nil {
-		return nil, err
-	}
-	return e, nil
-}
-
-// fillEntryFromChunk is readEntryFromChunk writing into an existing Entry.
-// chunk.Entry is 600 bytes, and the scan loop used to allocate one per row and
-// then copy it into the result slice; filling the slice element in place drops
-// both the allocation and the copy.
-func fillEntryFromChunk(cols *chunkColumns, row int, e *chunk.Entry) error {
-	return fillEntryFromChunkProjected(cols, row, e, true)
-}
-
-func fillEntryFromChunkProjected(cols *chunkColumns, row int, e *chunk.Entry, includeBody bool) error {
-	*e = chunk.Entry{}
-	c := &chunkRow{c: cols, row: row}
-
-	c.i64("id", cols.deltaInt64, &e.ID)
-	c.i64("ts", cols.zstdInt64, &e.Ts)
-	c.i64("received_at", cols.deltaInt64, &e.ReceivedAt)
-	c.str("level", cols.dictBitpack, &e.Level)
-	c.str("service", cols.dictZstd, &e.Service)
-	c.str("env", cols.dictZstd, &e.Env)
-	c.str("message", cols.zstdBlockStrings, &e.Message)
+// projectRows materializes the given rows of a chunk — late materialization.
+//
+// Filters and the per-chunk top-N already ran against the filter columns only,
+// so by the time a row is built the caller knows it is part of the answer.
+// Building it used to go through the whole-column decoders: every one of ~45
+// columns was decoded for every row in the chunk, cached or not, to fill fifty
+// entries. A 50-row search over a sealed 120k-row hour allocated ~118MB that
+// way. Here a column already decoded in full — by this scan's filters or by an
+// earlier query, through the shared column cache — is read from that decoding;
+// any other column is decoded for exactly these rows and not cached, since a
+// handful of rows is not worth pinning a whole column for.
+//
+// rows must be sorted ascending and unique. Any read failure other than an
+// absent column (a chunk written before that column existed, which reads as
+// zero values) fails the whole call, so a corrupt chunk can never masquerade as
+// entries full of empty fields.
+func projectRows(c *chunkColumns, rows []int, includeBody bool) ([]chunk.Entry, error) {
+	p := &rowProjector{c: c, rows: rows, entries: make([]chunk.Entry, len(rows))}
+	r := c.r
+	p.ints("id", r.ReadDeltaInt64At, func(e *chunk.Entry) *int64 { return &e.ID })
+	p.ints("ts", r.ReadZstdInt64At, func(e *chunk.Entry) *int64 { return &e.Ts })
+	p.ints("received_at", r.ReadDeltaInt64At, func(e *chunk.Entry) *int64 { return &e.ReceivedAt })
+	p.strs("level", r.ReadDictBitpackAt, func(e *chunk.Entry) *string { return &e.Level })
+	p.strs("service", r.ReadDictZstdAt, func(e *chunk.Entry) *string { return &e.Service })
+	p.strs("env", r.ReadDictZstdAt, func(e *chunk.Entry) *string { return &e.Env })
+	p.strs("message", r.ReadZstdBlockStringsAt, func(e *chunk.Entry) *string { return &e.Message })
 	// kind is a dict column (schema.go) and must be read with the dict reader.
-	// It was listed among the sparse-string columns, so the dict bytes were
-	// parsed with the wrong decoder and Kind came back empty from every chunk.
-	c.str("kind", cols.dictZstd, &e.Kind)
-
+	p.strs("kind", r.ReadDictZstdAt, func(e *chunk.Entry) *string { return &e.Kind })
 	for _, f := range entrySparseStrings {
-		c.str(f.col, cols.sparseStrings, f.get(e))
+		p.strs(f.col, r.ReadSparseStringsAt, f.get)
 	}
-
-	// Status (stored as sparse dict string, needs int conversion)
-	var status string
-	c.str("status", cols.sparseStrings, &status)
-	if status != "" {
-		if v, err := strconv.Atoi(status); err == nil {
-			e.Status = v
-		}
-	}
-
+	p.status()
 	for _, f := range entrySparseInts {
-		c.sparseInt(f.col, f.get(e))
+		p.sparseInts(f.col, f.get)
 	}
-
-	c.sparseBool("n_plus_one", &e.NPlusOne)
-
+	p.nPlusOne()
 	if includeBody {
-		var body []byte
-		c.sparseBytes("body", &body)
-		if body != nil {
-			e.Body = body
+		p.body()
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.entries, nil
+}
+
+// rowProjector fills a page of entries one column at a time, keeping the first
+// error.
+type rowProjector struct {
+	c       *chunkColumns
+	rows    []int
+	entries []chunk.Entry
+	err     error
+}
+
+// projectColumn returns name's values at rows: picked out of a full decoding
+// when this scan or the shared cache already holds one, otherwise decoded for
+// just those rows. Values from a full decoding are shared with the cache and
+// must not be written through.
+func projectColumn[T any](c *chunkColumns, memo map[string][]T, name string, rows []int, at func(string, []int) ([]T, error)) ([]T, error) {
+	if full, ok, err := fullColumn(c, memo, name); err != nil {
+		return nil, err
+	} else if ok {
+		return pickRows(full, rows), nil
+	}
+	return at(name, rows)
+}
+
+// fullColumn reports a full decoding of name already held by this scan or by
+// the shared cache, without decoding anything.
+func fullColumn[T any](c *chunkColumns, memo map[string][]T, name string) ([]T, bool, error) {
+	if err, ok := c.errs[name]; ok {
+		return nil, false, err
+	}
+	if v, ok := memo[name]; ok {
+		return v, true, nil
+	}
+	if c.shared == nil || c.path == "" {
+		return nil, false, nil
+	}
+	if v, ok := c.shared.get(columnKey{chunkPath: c.path, column: name}); ok {
+		if typed, ok := v.([]T); ok {
+			return typed, true, nil
 		}
 	}
+	return nil, false, nil
+}
 
-	return c.err
+// pickRows returns full's values at rows; a row past the end reads as zero.
+func pickRows[T any](full []T, rows []int) []T {
+	out := make([]T, len(rows))
+	for k, row := range rows {
+		if row >= 0 && row < len(full) {
+			out[k] = full[row]
+		}
+	}
+	return out
+}
+
+func (p *rowProjector) fail(name string, err error) {
+	if p.err == nil {
+		p.err = fmt.Errorf("read column %q: %w", name, err)
+	}
+}
+
+func (p *rowProjector) ints(name string, at func(string, []int) ([]int64, error), dst func(*chunk.Entry) *int64) {
+	if p.err != nil {
+		return
+	}
+	vals, err := projectColumn(p.c, p.c.ints, name, p.rows, at)
+	if err != nil {
+		p.fail(name, err)
+		return
+	}
+	for k := range p.entries {
+		*dst(&p.entries[k]) = vals[k]
+	}
+}
+
+func (p *rowProjector) strs(name string, at func(string, []int) ([]string, error), dst func(*chunk.Entry) *string) {
+	if p.err != nil {
+		return
+	}
+	vals, err := projectColumn(p.c, p.c.strs, name, p.rows, at)
+	if err != nil {
+		p.fail(name, err)
+		return
+	}
+	for k := range p.entries {
+		*dst(&p.entries[k]) = vals[k]
+	}
+}
+
+// status is stored as a sparse dict string and converted to an int.
+func (p *rowProjector) status() {
+	var raw []string
+	p.strsInto("status", &raw)
+	for k, v := range raw {
+		if v == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(v); err == nil {
+			p.entries[k].Status = n
+		}
+	}
+}
+
+func (p *rowProjector) strsInto(name string, out *[]string) {
+	if p.err != nil {
+		return
+	}
+	vals, err := projectColumn(p.c, p.c.strs, name, p.rows, p.c.r.ReadSparseStringsAt)
+	if err != nil {
+		p.fail(name, err)
+		return
+	}
+	*out = vals
+}
+
+// sparseInts reads a nullable int64 column into an int field.
+func (p *rowProjector) sparseInts(name string, dst func(*chunk.Entry) *int) {
+	if p.err != nil {
+		return
+	}
+	full, ok, err := fullColumn(p.c, p.c.optInts, name)
+	if err != nil {
+		p.fail(name, err)
+		return
+	}
+	if ok {
+		for k, v := range pickRows(full, p.rows) {
+			if v != nil {
+				*dst(&p.entries[k]) = int(*v)
+			}
+		}
+		return
+	}
+	got, err := p.c.r.ReadSparseInt64At(name, p.rows)
+	if err != nil {
+		p.fail(name, err)
+		return
+	}
+	for k, present := range got.Present {
+		if present {
+			*dst(&p.entries[k]) = int(got.Values[k])
+		}
+	}
+}
+
+// nPlusOne copies each value rather than storing the column's pointer: a full
+// decoding is shared across queries through the column cache, so handing its
+// pointer out in an Entry would let a caller mutating the field rewrite the
+// chunk's value for everyone else.
+func (p *rowProjector) nPlusOne() {
+	if p.err != nil {
+		return
+	}
+	vals, err := projectColumn(p.c, p.c.bools, "n_plus_one", p.rows, p.c.r.ReadSparseBoolAt)
+	if err != nil {
+		p.fail("n_plus_one", err)
+		return
+	}
+	for k, v := range vals {
+		if v != nil {
+			b := *v
+			p.entries[k].NPlusOne = &b
+		}
+	}
+}
+
+// body copies each blob for the same reason: Entry.Body is handed to callers,
+// and aliasing a cached column would let a caller's write corrupt the chunk for
+// every later reader. Row-selective decodes already return copies.
+func (p *rowProjector) body() {
+	if p.err != nil {
+		return
+	}
+	full, ok, err := fullColumn(p.c, p.c.blobs, "body")
+	if err != nil {
+		p.fail("body", err)
+		return
+	}
+	if ok {
+		for k, v := range pickRows(full, p.rows) {
+			if v != nil {
+				p.entries[k].Body = append([]byte(nil), v...)
+			}
+		}
+		return
+	}
+	vals, err := p.c.r.ReadSparseBytesAt("body", p.rows)
+	if err != nil {
+		p.fail("body", err)
+		return
+	}
+	for k, v := range vals {
+		if v != nil {
+			p.entries[k].Body = v
+		}
+	}
 }

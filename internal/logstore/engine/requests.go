@@ -201,21 +201,16 @@ func topRowsByColumn(c *chunkColumns, rows []int, column string, n int) ([]int, 
 	return ordered, nil
 }
 
-// appendRows materializes rows onto out, filling each entry in place. A row
-// that cannot be decoded is dropped with a warning rather than failing the
-// whole scan: the rest of the range is still a better answer than nothing.
+// appendRows materializes rows (ascending) onto out. A chunk that cannot be
+// decoded is dropped with a warning rather than failing the whole scan: the
+// rest of the range is still a better answer than nothing.
 func appendRows(c *chunkColumns, rows []int, out *[]chunk.Entry) {
-	base := len(*out)
-	*out = append(*out, make([]chunk.Entry, len(rows))...)
-	n := base
-	for _, row := range rows {
-		if err := fillEntryFromChunkProjected(c, row, &(*out)[n], false); err != nil {
-			slog.Warn("scan: skipped unreadable row", "row", row, "error", err)
-			continue
-		}
-		n++
+	entries, err := projectRows(c, rows, false)
+	if err != nil {
+		slog.Warn("scan: skipped unreadable rows", "rows", len(rows), "error", err)
+		return
 	}
-	*out = (*out)[:n]
+	*out = append(*out, entries...)
 }
 
 // sortRequestEntries orders entries by a request metric, descending, with a
