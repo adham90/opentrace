@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,7 +57,7 @@ const (
 
 func main() {
 	err, code := dispatch(os.Args[1:])
-	if err != nil {
+	if err != nil && !errors.Is(err, errReported) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 	}
 	if code != 0 {
@@ -89,6 +90,8 @@ func dispatch(args []string) (error, int) {
 		return withFailure(runStatus())
 	case "logs":
 		return withFailure(runLogs())
+	case "errors":
+		return withFailure(runErrors())
 	case "version", "--version", "-v":
 		fmt.Println("opentrace " + version.Full())
 		return nil, 0
@@ -129,6 +132,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "CLI commands (connect to a running server):")
 	fmt.Fprintln(w, "  status    Show server health and summary stats")
 	fmt.Fprintln(w, "  logs      Stream live log tail")
+	fmt.Fprintln(w, "  errors    Show the top unresolved errors")
+	fmt.Fprintln(w, "  (add --json to status, logs or errors for machine-readable output)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  version   Print version information")
 	fmt.Fprintln(w)

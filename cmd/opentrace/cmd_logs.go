@@ -18,22 +18,28 @@ import (
 
 // runLogs implements `opentrace logs` — streaming log tail.
 func runLogs() error {
+	return logsCmd(os.Args[2:], os.Stdout)
+}
+
+// logsCmd is runLogs with its arguments and output stream injected. With
+// --json each entry is one JSON object per line (NDJSON).
+func logsCmd(args []string, stdout io.Writer) error {
 	cfg, err := cliconfig.Load()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
-	applyFlagOverrides(cfg)
+	applyFlagOverrides(cfg, args)
 
-	level := flagValue("--level")
-	service := flagValue("--service")
-	env := flagValue("--env")
-	since := flagValue("--since")
-	jsonOutput := hasFlag("--json")
-	noColor := hasFlag("--no-color")
-	follow := !hasFlag("--no-follow")
+	level := flagValue(args, "--level")
+	service := flagValue(args, "--service")
+	env := flagValue(args, "--env")
+	since := flagValue(args, "--since")
+	jsonOutput := hasFlag(args, "--json")
+	noColor := hasFlag(args, "--no-color")
+	follow := !hasFlag(args, "--no-follow")
 
 	// If piped (not a TTY), disable follow and color by default
-	if fi, err := os.Stdout.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+	if !isTerminal(stdout) {
 		follow = false
 		noColor = true
 	}
@@ -46,6 +52,7 @@ func runLogs() error {
 
 	client := apiclient.New(cfg.Endpoint, cfg.APIKey)
 	filters := logFilters{
+		out:      stdout,
 		endpoint: cfg.Endpoint,
 		apiKey:   cfg.APIKey,
 		level:    level,
@@ -66,7 +73,7 @@ func runLogs() error {
 				return err
 			}
 		}
-		return streamLogs(client, level, service, "", env, jsonOutput, noColor, lastID)
+		return streamLogs(stdout, client, level, service, "", env, jsonOutput, noColor, lastID)
 	}
 
 	// One-shot: dump logs and exit
@@ -84,6 +91,7 @@ const (
 
 // logFilters carries everything needed to query the tail endpoint.
 type logFilters struct {
+	out      io.Writer
 	endpoint string
 	apiKey   string
 	level    string
@@ -130,7 +138,7 @@ func dumpLogs(f logFilters, jsonOutput, noColor bool) (int64, error) {
 		}
 
 		for _, entry := range resp.Logs {
-			printLogEntry(entry, jsonOutput, noColor)
+			printLogEntry(f.out, entry, jsonOutput, noColor)
 			printed++
 			if entry.ID > lastID {
 				lastID = entry.ID
@@ -198,22 +206,32 @@ const (
 )
 
 // printLogEntry writes one entry in the selected output format.
-func printLogEntry(entry apiclient.LogEntry, jsonOutput, noColor bool) {
+func printLogEntry(w io.Writer, entry apiclient.LogEntry, jsonOutput, noColor bool) {
 	if jsonOutput {
 		data, err := json.Marshal(entry)
 		if err != nil {
 			return
 		}
-		fmt.Println(string(data))
+		fmt.Fprintln(w, string(data))
 		return
 	}
-	fmt.Println(formatLogLine(entry, noColor))
+	fmt.Fprintln(w, formatLogLine(entry, noColor))
+}
+
+// isTerminal reports whether w is a character device such as a TTY.
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
 }
 
 // streamLogs connects to the SSE endpoint and streams logs in real time.
 // Entries with an ID at or below afterID were already printed as history and
 // are skipped.
-func streamLogs(client *apiclient.Client, level, service, search, env string, jsonOutput, noColor bool, afterID int64) error {
+func streamLogs(w io.Writer, client *apiclient.Client, level, service, search, env string, jsonOutput, noColor bool, afterID int64) error {
 	url, err := client.LogStreamURL(level, service, search, env)
 	if err != nil {
 		return err
@@ -262,10 +280,10 @@ func streamLogs(client *apiclient.Client, level, service, search, env string, js
 			continue // already printed as history
 		}
 		if jsonOutput {
-			fmt.Println(data)
+			fmt.Fprintln(w, data)
 			continue
 		}
-		fmt.Println(formatLogLine(entry, noColor))
+		fmt.Fprintln(w, formatLogLine(entry, noColor))
 	}
 
 	if err := scanner.Err(); err != nil {
