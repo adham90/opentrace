@@ -230,7 +230,7 @@ http.ListenAndServe(":8080", ot.Middleware(mux))
 See [sdk/go](sdk/go) for SQL (`opentrace.OpenDB`), outbound HTTP
 (`ot.Transport`) and background jobs (`ot.StartJob`).
 
-The SDK captures structured logs, request lifecycle data (SQL queries, external API calls, cache metrics, view rendering, email delivery), error traces with stack traces, and runtime metrics — all sent as flat JSON with async I/O. Your app never blocks.
+What an SDK records depends on what its framework exposes: the Go SDK covers requests, panics, `slog` lines, SQL queries, outbound HTTP calls and background jobs (see [sdk/go](sdk/go)); the Ruby and Node SDKs document theirs in their own READMEs. Every SDK sends flat JSON in the background, so your app never blocks on OpenTrace.
 
 **Any other stack — no adapter needed.** The SDKs are convenience, not a
 requirement: ingestion is one HTTP endpoint taking flat JSON, and the full
@@ -351,7 +351,7 @@ OpenTrace exposes its tools through two MCP tools with the same arguments: `open
 | **setup** | status, detect, guide, verify | SDK setup assistant — detects framework, provides config with API key |
 | **admin** | update_retention, users, update_role, toggle_active, delete_user, audit | User management, retention, audit log (admin only) |
 
-A call names the tool and action, and passes the common filters — `since`, `service`, `environment`, `query`, `level`, `limit`, `fingerprint`, `user_id`, `trace_id` — as typed top-level arguments; anything else goes in `params`. `tool="describe" action="errors"` (or `"errors.resolve"`) lists every action's parameters with types and which are required. Results are compact by default; pass `detail="full"` for the verbose form.
+A call names the tool and action, and passes the common filters — `since`, `service`, `environment`, `query`, `level`, `limit`, `fingerprint`, `user_id`, `trace_id` — as typed top-level arguments; anything else goes in `params`. `tool="describe" action="errors"` (or `"errors.resolve"`) lists every action's parameters with types and which are required. Results are compact by default; `detail="brief"` also cuts every top-level list to three items, and `detail="full"` returns the verbose form.
 
 The HTTP endpoint (`/mcp`, Streamable HTTP) is stateless, so a server restart or deploy never drops a connected agent. The legacy `/mcp-sse` endpoint still works for older `.mcp.json` files.
 
@@ -489,7 +489,7 @@ go build -o opentrace ./cmd/opentrace
 ```
 
 ```bash
-go test -short -race ./...    # unit tests (44 packages)
+go test -short -race ./...    # unit tests
 go vet ./...                  # linting
 ```
 
