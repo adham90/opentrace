@@ -198,6 +198,11 @@ curl -s https://your-server.com/connect | bash
 
 **No client install needed.** Just curl and bash. The script creates `.mcp.json` in your project — Claude Code reads this file and connects to OpenTrace automatically — and pre-approves the read-only `opentrace_read` tool, so the agent can investigate production without asking you on every call. Anything that changes state (resolving an error, creating a watch) goes through the `opentrace` tool and still asks.
 
+Then tell your agent when to use it: paste the snippet from
+[`docs/agents.md`](docs/agents.md) into your `AGENTS.md` or `CLAUDE.md`. It
+also covers the `opentrace` CLI (`status`, `errors`, `logs`, each with
+`--json`) for agents that prefer shell commands to MCP tools.
+
 ### 3. Set up the SDK
 
 Open Claude Code and ask:
