@@ -136,7 +136,7 @@ start_container() {
 # bash. With "-" there is no terminal; otherwise the answer is typed at the
 # domain prompt on a terminal.
 install() {
-  local name="${PREFIX}-$1" log="$WORK/$2.log" answer=$3
+  local name="${PREFIX}-$1" label=$2 log="$WORK/$2.log" answer=$3
   shift 3
   local envs=() e rc=0
   for e in "$@"; do envs+=(-e "$e"); done
@@ -146,10 +146,10 @@ install() {
     docker exec -i "${envs[@]}" "$name" timeout "$INSTALL_TIMEOUT" bash /root/run-tty.sh "$answer" </dev/null >"$log.raw" 2>&1 || rc=$?
     tr -d '\r' <"$log.raw" >"$log"
   fi
-  echo "---- [$2] installer output ----"
+  echo "---- [$label] installer output ----"
   cat "$log"
   if [ "$rc" -ne 0 ]; then
-    fail "$2" "installer exited with $rc"
+    fail "$label" "installer exited with $rc"
     return 1
   fi
 }
