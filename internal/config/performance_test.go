@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func clearPerformanceEnv(t *testing.T) {
@@ -27,6 +28,9 @@ func clearPerformanceEnv(t *testing.T) {
 		"OPENTRACE_POSTPROCESS_QUEUE",
 		"OPENTRACE_ACCESS_LOG",
 		"OPENTRACE_WAL_COMPRESS_BODY",
+		"OPENTRACE_WAL_SYNC",
+		"OPENTRACE_LIVE_SEAL_INTERVAL",
+		"OPENTRACE_LIVE_SEAL_ENTRIES",
 	} {
 		t.Setenv(key, "")
 	}
@@ -157,5 +161,53 @@ func TestPerformanceConfigRejectsInvalidValues(t *testing.T) {
 	t.Setenv("OPENTRACE_SEAL_CHUNK_ENTRIES", "50001")
 	if _, err := loadPerformanceConfig(false); err == nil {
 		t.Fatal("expected invalid seal chunk size error")
+	}
+}
+
+func TestPerformanceConfigWALSync(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		ok   bool
+	}{
+		{"", 0, true},
+		{"always", 0, true},
+		{"ALWAYS", 0, true},
+		{"1s", time.Second, true},
+		{"250ms", 250 * time.Millisecond, true},
+		{"0s", 0, false},
+		{"-1s", 0, false},
+		{"2m", 0, false},
+		{"sometimes", 0, false},
+	} {
+		clearPerformanceEnv(t)
+		t.Setenv("OPENTRACE_WAL_SYNC", tc.raw)
+		cfg, err := loadPerformanceConfig(false)
+		if (err == nil) != tc.ok {
+			t.Fatalf("OPENTRACE_WAL_SYNC=%q: err = %v, want ok=%v", tc.raw, err, tc.ok)
+		}
+		if tc.ok && cfg.WALSyncInterval != tc.want {
+			t.Fatalf("OPENTRACE_WAL_SYNC=%q: interval %s, want %s", tc.raw, cfg.WALSyncInterval, tc.want)
+		}
+	}
+}
+
+func TestPerformanceConfigLiveSeal(t *testing.T) {
+	clearPerformanceEnv(t)
+	cfg, err := loadPerformanceConfig(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LiveSealInterval != 10*time.Minute || cfg.LiveSealEntries != 0 {
+		t.Fatalf("live seal defaults = %s / %d", cfg.LiveSealInterval, cfg.LiveSealEntries)
+	}
+	t.Setenv("OPENTRACE_LIVE_SEAL_INTERVAL", "off")
+	t.Setenv("OPENTRACE_LIVE_SEAL_ENTRIES", "4096")
+	if cfg, err = loadPerformanceConfig(false); err != nil || cfg.LiveSealInterval != 0 || cfg.LiveSealEntries != 4096 {
+		t.Fatalf("overrides not applied: %v %#v", err, cfg)
+	}
+	t.Setenv("OPENTRACE_LIVE_SEAL_INTERVAL", "soon")
+	if _, err := loadPerformanceConfig(false); err == nil {
+		t.Fatal("expected invalid live seal interval error")
 	}
 }

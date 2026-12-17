@@ -231,6 +231,8 @@ func applyPerformanceConfig(perf config.PerformanceConfig) engine.Options {
 		"search_concurrency", perf.SearchConcurrency,
 		"max_concurrent_queries", perf.MaxConcurrentQueries,
 		"seal_chunk_entries", perf.SealChunkEntries,
+		"wal_sync_interval", perf.WALSyncInterval,
+		"live_seal_interval", perf.LiveSealInterval,
 	)
 	return opts
 }
@@ -247,6 +249,9 @@ func logStoreOptions(perf config.PerformanceConfig) engine.Options {
 	opts.SealChunkEntries = perf.SealChunkEntries
 	opts.MaxScanRows = perf.MaxScanRows
 	opts.CompressWALBodies = perf.WALCompressBody
+	opts.WALSyncInterval = perf.WALSyncInterval
+	opts.LiveSealInterval = perf.LiveSealInterval
+	opts.LiveSealEntries = perf.LiveSealEntries
 	return opts
 }
 

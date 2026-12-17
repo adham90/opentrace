@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -59,7 +60,26 @@ type PerformanceConfig struct {
 	PostprocessQueue     int
 	AccessLog            bool
 	WALCompressBody      bool
+	// WALSyncInterval is OPENTRACE_WAL_SYNC: zero fsyncs the WAL on every
+	// ingest request ("always"); a duration fsyncs at most once per interval.
+	WALSyncInterval time.Duration
+	// LiveSealInterval is how often the unsealed hour is written out as
+	// indexed chunks (zero disables); LiveSealEntries seals sooner once that
+	// many rows are waiting (zero derives it from SealChunkEntries).
+	LiveSealInterval time.Duration
+	LiveSealEntries  int
 }
+
+const (
+	// defaultLiveSealInterval bounds how long a row waits in the WAL before
+	// it is indexed like sealed data.
+	defaultLiveSealInterval = 10 * time.Minute
+	// maxWALSyncInterval bounds the data a power failure can take in
+	// interval mode.
+	maxWALSyncInterval = time.Minute
+	// walSyncAlways is the OPENTRACE_WAL_SYNC value for per-request fsync.
+	walSyncAlways = "always"
+)
 
 func balancedPerformanceConfig(devMode bool) PerformanceConfig {
 	return PerformanceConfig{
@@ -79,6 +99,7 @@ func balancedPerformanceConfig(devMode bool) PerformanceConfig {
 		PostprocessQueue:     128,
 		AccessLog:            devMode,
 		WALCompressBody:      true,
+		LiveSealInterval:     defaultLiveSealInterval,
 	}
 }
 
@@ -115,7 +136,8 @@ func tinyPerformanceConfig(devMode bool) PerformanceConfig {
 		AccessLog:            devMode,
 		// The WAL is transient and its sealed body column is compressed later.
 		// Skipping the first compression trades disk bandwidth for much less CPU.
-		WALCompressBody: false,
+		WALCompressBody:  false,
+		LiveSealInterval: defaultLiveSealInterval,
 	}
 }
 
@@ -149,6 +171,7 @@ func memoryPerformanceConfig(memoryMB int, devMode bool) PerformanceConfig {
 		PostprocessQueue:     clamp(memoryMB/4, 32, 128),
 		AccessLog:            devMode,
 		WALCompressBody:      large,
+		LiveSealInterval:     defaultLiveSealInterval,
 	}
 }
 
@@ -224,6 +247,7 @@ func loadPerformanceConfig(devMode bool) (PerformanceConfig, error) {
 		{"OPENTRACE_MAX_CONCURRENT_QUERIES", &cfg.MaxConcurrentQueries, 1, 1024},
 		{"OPENTRACE_SEAL_CHUNK_ENTRIES", &cfg.SealChunkEntries, 512, 50000},
 		{"OPENTRACE_MAX_SCAN_ROWS", &cfg.MaxScanRows, 1000, 10000000},
+		{"OPENTRACE_LIVE_SEAL_ENTRIES", &cfg.LiveSealEntries, 512, 50000},
 		{"OPENTRACE_INGEST_RATE_LIMIT_PER_MINUTE", &cfg.IngestRatePerMinute, 1, 1 << 30},
 		{"OPENTRACE_INGEST_INFLIGHT_MB", &cfg.IngestInFlightMB, 10, 1 << 20},
 		{"OPENTRACE_POSTPROCESS_WORKERS", &cfg.PostprocessWorkers, 1, 1024},
@@ -240,7 +264,48 @@ func loadPerformanceConfig(devMode bool) (PerformanceConfig, error) {
 	if err := envBoolOverride("OPENTRACE_WAL_COMPRESS_BODY", &cfg.WALCompressBody); err != nil {
 		return PerformanceConfig{}, err
 	}
+	if err := parseWALSync(os.Getenv("OPENTRACE_WAL_SYNC"), &cfg.WALSyncInterval); err != nil {
+		return PerformanceConfig{}, err
+	}
+	if err := envDurationOverride("OPENTRACE_LIVE_SEAL_INTERVAL", &cfg.LiveSealInterval, 0, 24*time.Hour); err != nil {
+		return PerformanceConfig{}, err
+	}
 	return cfg, nil
+}
+
+// parseWALSync reads OPENTRACE_WAL_SYNC: empty or "always" fsyncs every
+// ingest request; a positive duration up to maxWALSyncInterval fsyncs at most
+// once per interval.
+func parseWALSync(raw string, dst *time.Duration) error {
+	raw = strings.TrimSpace(strings.ToLower(raw))
+	if raw == "" || raw == walSyncAlways {
+		*dst = 0
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 || d > maxWALSyncInterval {
+		return fmt.Errorf("invalid value for OPENTRACE_WAL_SYNC: %q (want %q or a duration from 1ms to %s, e.g. 1s)", raw, walSyncAlways, maxWALSyncInterval)
+	}
+	*dst = d
+	return nil
+}
+
+// envDurationOverride reads a duration; "0" or "off" set it to zero.
+func envDurationOverride(key string, dst *time.Duration, minValue, maxValue time.Duration) error {
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if raw == "" {
+		return nil
+	}
+	if raw == "off" || raw == "0" {
+		*dst = 0
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < minValue || d > maxValue {
+		return fmt.Errorf("invalid value for %s: %q (want a duration up to %s, or off)", key, raw, maxValue)
+	}
+	*dst = d
+	return nil
 }
 
 func envIntOverride(key string, dst *int, minValue, maxValue int) error {
