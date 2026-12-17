@@ -381,6 +381,15 @@ func run() error {
 
 	startHourlySeal(ctx, logEngine)
 
+	// Every watch writer in this process (MCP tool, auto-watcher, scheduler,
+	// session manager) goes through the cache, so the stream evaluator can
+	// match each ingest batch against memory instead of querying SQLite.
+	watchCache := watcher.NewActiveWatchCache(deps.WatchStore)
+	if err := watchCache.Refresh(ctx); err != nil {
+		slog.Warn("loading active watches failed; retrying in the background", "error", err)
+	}
+	deps.WatchStore = watchCache
+
 	// Agent-first watch components
 	watchMetrics := watcher.NewWatchMetrics(deps.LogStore)
 	deps.WatchMetrics = watchMetrics

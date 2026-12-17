@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/adham90/opentrace/pkg/store"
 )
@@ -96,7 +97,10 @@ func TestWatchStreamEvaluator_NotifiesOnAlert(t *testing.T) {
 	}
 
 	stream := NewWatchStreamEvaluator(ctx, watchStore, evaluator, nil, []WatchAlertNotifier{notifier})
-	stream.evaluateMatching(map[string]bool{"web": true})
+	if err := stream.watches.Refresh(ctx); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	stream.evaluateDue(stream.dueWatches(map[string]bool{"web": true}, time.Now()))
 	stream.notify.wait()
 
 	if notifier.getCalls() != 1 {
