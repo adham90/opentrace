@@ -247,30 +247,44 @@ func TestOrphanedHourWithLiveChunksReseals(t *testing.T) {
 	}
 }
 
-// TestBackgroundLiveSealerChunksTheHour covers both triggers: the row count
-// and the interval.
+// TestBackgroundLiveSealerChunksTheHour covers both triggers. The row count
+// writes whole chunks of LiveSealEntries rows only, leaving the remainder in
+// the WAL, so a busy hour is not cut into extra short chunks; the interval
+// writes everything that is waiting.
 func TestBackgroundLiveSealerChunksTheHour(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		interval time.Duration
-		entries  int
-	}{{"by size", time.Hour, 200}, {"by interval", 20 * time.Millisecond, 1 << 30}} {
+		name               string
+		interval           time.Duration
+		entries            int
+		wantRows, wantChks int
+	}{
+		{"by size", time.Hour, 200, 400, 2},
+		{"by interval", 20 * time.Millisecond, 1 << 30, 500, 1},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := DefaultOptions()
 			opts.LiveSealInterval, opts.LiveSealEntries = tc.interval, tc.entries
 			s, base := newClockedStoreOpts(t, opts)
-			if _, err := s.Ingest(liveBatch(base, 0, 300)); err != nil {
+			if _, err := s.Ingest(liveBatch(base, 0, 500)); err != nil {
 				t.Fatal(err)
 			}
 			deadline := time.Now().Add(10 * time.Second)
 			for {
-				if v := s.liveView(s.writer.SegmentHour()); v != nil && v.Meta.EntryCount == 300 {
-					return
+				if v := s.liveView(s.writer.SegmentHour()); v != nil && v.Meta.EntryCount == tc.wantRows {
+					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatal("the live hour was never chunked")
+					t.Fatalf("the live hour never reached %d chunked rows", tc.wantRows)
 				}
 				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond)
+			s.sealMu.Lock()
+			s.sealMu.Unlock()
+			v := s.liveView(s.writer.SegmentHour())
+			if v.Meta.EntryCount != tc.wantRows || len(v.Meta.Chunks) != tc.wantChks {
+				t.Fatalf("live prefix holds %d rows in %d chunks, want %d in %d",
+					v.Meta.EntryCount, len(v.Meta.Chunks), tc.wantRows, tc.wantChks)
 			}
 		})
 	}

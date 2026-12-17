@@ -56,9 +56,18 @@ type liveSegment struct {
 
 // SealLiveChunks writes the live hour's rows that are not in a chunk yet as
 // indexed chunks, without sealing the hour. The background sealer calls it on
-// its schedule; it is exported for tools and tests that want the live hour
+// its interval; it is exported for tools and tests that want the live hour
 // indexed now.
 func (s *Store) SealLiveChunks() error {
+	return s.sealLive(false)
+}
+
+// sealLive extends the live hour's chunked prefix. With fullOnly it writes
+// only whole chunks of LiveSealEntries rows and leaves the remainder in the
+// WAL: a seal triggered by volume would otherwise cut a short chunk from
+// whatever arrived while it ran, and a busy hour would end up in twice as many
+// chunks as a regular seal makes.
+func (s *Store) sealLive(fullOnly bool) error {
 	s.sealMu.Lock()
 	defer s.sealMu.Unlock()
 
@@ -80,13 +89,17 @@ func (s *Store) SealLiveChunks() error {
 	if count <= ls.rows {
 		return nil
 	}
-	return s.extendLive(ls, size)
+	if fullOnly {
+		return s.extendLive(ls, size, s.opts.LiveSealEntries, true)
+	}
+	return s.extendLive(ls, size, s.opts.SealChunkEntries, false)
 }
 
-// extendLive writes the WAL rows after ls's prefix as chunks — up to byte
-// limit, or to the end of the file when limit is negative — and publishes the
-// longer prefix to queries. Caller holds sealMu.
-func (s *Store) extendLive(ls *liveSegment, limit int64) error {
+// extendLive writes the WAL rows after ls's prefix as chunks of up to
+// chunkRows rows — up to byte limit, or to the end of the file when limit is
+// negative — and publishes the longer prefix to queries. With fullOnly a
+// trailing short chunk is left in the WAL. Caller holds sealMu.
+func (s *Store) extendLive(ls *liveSegment, limit int64, chunkRows int, fullOnly bool) error {
 	f, err := os.Open(ls.walPath)
 	if err != nil {
 		return fmt.Errorf("live seal: open WAL: %w", err)
@@ -107,8 +120,9 @@ func (s *Store) extendLive(ls *liveSegment, limit int64) error {
 	for {
 		// A physical chunk never crosses a logical ID-chunk boundary, as in
 		// sealWAL, so ID ranges stay contiguous within each chunk.
-		batch = nextBatchGrowing(sc, batch[:0], min(s.opts.SealChunkEntries, chunkSize-rows%chunkSize))
-		if len(batch) == 0 {
+		target := min(chunkRows, chunkSize-rows%chunkSize)
+		batch = nextBatchGrowing(sc, batch[:0], target)
+		if len(batch) == 0 || (fullOnly && len(batch) < target) {
 			break
 		}
 		if want := IDForPosition(ls.hour, rows); batch[0].ID != want {
@@ -162,7 +176,7 @@ func (s *Store) sealLivePrefix(ls *liveSegment) (*SegmentMeta, error) {
 	if IsSealComplete(ls.dir) {
 		return nil, fmt.Errorf("refusing to reseal %s: segment already sealed", SegmentDirName(ls.hour))
 	}
-	if err := s.extendLive(ls, -1); err != nil {
+	if err := s.extendLive(ls, -1, s.opts.SealChunkEntries, false); err != nil {
 		return nil, err
 	}
 	return commitSeal(ls.dir, ls.walPath, ls.acc)
@@ -196,9 +210,9 @@ func (s *Store) startLiveSealer() {
 			case <-s.liveStop:
 				return
 			case <-ticker.C:
-				s.sealLiveIfBehind(1)
+				s.sealLiveIfBehind(1, false)
 			case <-s.liveKick:
-				s.sealLiveIfBehind(s.opts.LiveSealEntries)
+				s.sealLiveIfBehind(s.opts.LiveSealEntries, true)
 			}
 		}
 	}()
@@ -231,7 +245,7 @@ func (s *Store) kickLiveSeal() {
 	}
 }
 
-func (s *Store) sealLiveIfBehind(minRows int) {
+func (s *Store) sealLiveIfBehind(minRows int, fullOnly bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			slog.Error("live seal: recovered from panic", "panic", r)
@@ -240,7 +254,7 @@ func (s *Store) sealLiveIfBehind(minRows int) {
 	if s.unchunkedRows() < minRows {
 		return
 	}
-	if err := s.SealLiveChunks(); err != nil {
+	if err := s.sealLive(fullOnly); err != nil {
 		slog.Error("live seal failed", "error", err)
 	}
 }
