@@ -151,8 +151,10 @@ func printUsage(w io.Writer) {
 }
 
 // initApp performs shared initialization: config, SQLite database,
-// migrations, stores, and connector registry.
-func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
+// migrations, stores, and connector registry. owner is true for a process that
+// owns the log store as its writer (`serve`, `seed`); a reader sharing the
+// data dir with a running server must not run the owner's background sealing.
+func initApp(ctx context.Context, owner bool) (*server.Deps, *engine.Store, error) {
 	config.LoadEnvFile(".env")
 
 	cfg, err := config.Load()
@@ -160,6 +162,7 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 		return nil, nil, fmt.Errorf("loading config: %w", err)
 	}
 	logOpts := applyPerformanceConfig(cfg.Performance)
+	logOpts.Reader = !owner
 
 	// Ensure data directory exists
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -303,7 +306,7 @@ func runMCP() error {
 		return runMCPProxy(ctx, serverURL)
 	}
 
-	deps, logEngine, err := initApp(ctx)
+	deps, logEngine, err := initApp(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -409,7 +412,7 @@ func run() error {
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	defer cancelCtx()
 
-	deps, logEngine, err := initApp(ctx)
+	deps, logEngine, err := initApp(ctx, true)
 	if err != nil {
 		return err
 	}

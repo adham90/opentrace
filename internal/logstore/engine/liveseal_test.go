@@ -207,6 +207,49 @@ func TestRestartDiscardsUncommittedLiveChunks(t *testing.T) {
 	sameAnswers(t, "after re-chunking", liveAnswers(t, restarted, base, nil), want)
 }
 
+// TestReaderLeavesTheOwnersLiveChunksAlone: a reader process (a local
+// `opentrace mcp`) opening the data dir of a running server must neither
+// delete the server's live chunks nor start sealing the hour itself.
+func TestReaderLeavesTheOwnersLiveChunksAlone(t *testing.T) {
+	dir := t.TempDir()
+	owner, base := liveStore(t, dir)
+	if _, err := owner.Ingest(liveBatch(base, 0, 1200)); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.SealLiveChunks(); err != nil {
+		t.Fatal(err)
+	}
+	want := liveAnswers(t, owner, base, nil)
+	segDir := filepath.Join(dir, SegmentDirName(owner.writer.SegmentHour()))
+	before, _ := filepath.Glob(filepath.Join(segDir, "chunk_*"))
+	if len(before) == 0 {
+		t.Fatal("the owner wrote no live chunks")
+	}
+
+	opts := DefaultOptions()
+	opts.SealChunkEntries = 700
+	opts.LiveSealInterval = 10 * time.Millisecond
+	opts.LiveSealEntries = 1
+	opts.Reader = true
+	reader, err := NewStore(dir, opts)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(func() { reader.Close() })
+	if reader.writer.SegmentHour() != owner.writer.SegmentHour() {
+		t.Skip("the wall-clock hour turned during the test")
+	}
+	if reader.liveStop != nil {
+		t.Fatal("a reader started the live sealer")
+	}
+	time.Sleep(50 * time.Millisecond)
+	after, _ := filepath.Glob(filepath.Join(segDir, "chunk_*"))
+	if !slices.Equal(before, after) {
+		t.Fatalf("the reader changed the owner's chunks: %v -> %v", before, after)
+	}
+	sameAnswers(t, "reader", liveAnswers(t, reader, base, nil), want)
+}
+
 // TestOrphanedHourWithLiveChunksReseals: a crash after a partial seal and a
 // restart in a later hour leaves an orphaned active.wal beside uncommitted
 // chunks. Recovery must seal the hour from its WAL, not trust the chunks.

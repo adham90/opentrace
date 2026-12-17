@@ -75,6 +75,12 @@ type Options struct {
 	// LiveSealEntries seals early once this many rows are waiting. Zero means
 	// min(SealChunkEntries, 16384).
 	LiveSealEntries int
+
+	// Reader marks a store opened by a process that shares the data dir with
+	// the server that owns it, such as a local `opentrace mcp`. It starts no
+	// live sealer and leaves the open hour's chunk files alone: both belong to
+	// the owner, and touching them would race its sealing.
+	Reader bool
 }
 
 // DefaultOptions returns the configuration a Store uses out of the box.

@@ -15,7 +15,6 @@ import (
 	"github.com/adham90/opentrace/internal/backup/s3/s3test"
 	logadapter "github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/pkg/store"
 
 	_ "modernc.org/sqlite"
@@ -291,7 +290,7 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
 
-	eng, err := engine.NewStore(env.logsDir, nil, logsingest.PIIConfig{})
+	eng, err := engine.NewStore(env.logsDir, engine.DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -330,7 +329,7 @@ func TestBackupRestoreRoundTrip(t *testing.T) {
 		t.Fatalf("restored db note = %q", got)
 	}
 
-	restored, err := engine.NewStore(filepath.Join(target, "logs"), nil, logsingest.PIIConfig{})
+	restored, err := engine.NewStore(filepath.Join(target, "logs"), engine.DefaultOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

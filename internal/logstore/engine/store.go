@@ -100,9 +100,11 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 	if opts.MaxConcurrentQueries > 0 {
 		s.querySem = make(chan struct{}, opts.MaxConcurrentQueries)
 	}
-	_, walPath := writer.current()
-	clearUncommittedChunks(filepath.Dir(walPath))
-	s.startLiveSealer()
+	if !opts.Reader {
+		_, walPath := writer.current()
+		clearUncommittedChunks(filepath.Dir(walPath))
+		s.startLiveSealer()
+	}
 	return s, nil
 }
 
