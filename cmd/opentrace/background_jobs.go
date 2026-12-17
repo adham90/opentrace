@@ -28,14 +28,6 @@ const (
 	aggregationInterval    = 5 * time.Minute
 )
 
-// retiredJobTypes are housekeeping job types older builds enqueued. They now
-// run on in-process timers; a row a previous build left pending completes as a
-// no-op instead of failing as an unknown type.
-var retiredJobTypes = []string{
-	"cleanup:sessions", "cleanup:stale_servers", "retention:prune",
-	"retention:jobs", "aggregate:all", "heartbeat:ping",
-}
-
 // housekeepingTasks returns the purely internal periodic upkeep. None of it
 // needs to survive a restart — each task simply runs again at startup — so it
 // runs on in-process timers instead of through the persistent job queue.

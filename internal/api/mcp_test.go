@@ -11,7 +11,7 @@ import (
 )
 
 // TestMCPServerForRole_FailsClosed guards the privilege-escalation regression:
-// the HTTP/SSE transports used to hand every authenticated user the admin
+// the HTTP transport used to hand every authenticated user the admin
 // server. The selector must return the admin server only for admins and fall
 // back to the read-only member server for members and anonymous requests.
 func TestMCPServerForRole_FailsClosed(t *testing.T) {

@@ -7,29 +7,6 @@ import (
 	"github.com/adham90/opentrace/pkg/store"
 )
 
-func TestEnvScope_AllowsAll(t *testing.T) {
-	cases := []struct {
-		name    string
-		allowed []string
-		want    bool
-	}{
-		{"nil", nil, false},
-		{"empty", []string{}, false},
-		{"single_env", []string{"production"}, false},
-		{"multi_env", []string{"staging", "production"}, false},
-		{"wildcard_alone", []string{"*"}, true},
-		{"wildcard_mixed", []string{"staging", "*"}, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := EnvScope{Allowed: tc.allowed}.AllowsAll()
-			if got != tc.want {
-				t.Errorf("AllowsAll(%v) = %v, want %v", tc.allowed, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestEnvScope_Allows(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -39,8 +16,9 @@ func TestEnvScope_Allows(t *testing.T) {
 	}{
 		{"empty_denies_anything", nil, "production", false},
 		{"empty_denies_empty_env", nil, "", false},
-		{"wildcard_allows_any", []string{"*"}, "production", true},
-		{"wildcard_allows_empty", []string{"*"}, "", true},
+		{"star_is_not_a_wildcard", []string{"*"}, "production", false},
+		{"star_does_not_allow_empty", []string{"*"}, "", false},
+		{"single_denies_empty_env", []string{"staging"}, "", false},
 		{"single_matches", []string{"staging"}, "staging", true},
 		{"single_mismatch", []string{"staging"}, "production", false},
 		{"multi_first", []string{"staging", "production"}, "staging", true},
@@ -65,10 +43,8 @@ func TestEnvScope_SoleEnv(t *testing.T) {
 		wantOK  bool
 	}{
 		{"empty", nil, "", false},
-		{"single_non_wildcard", []string{"production"}, "production", true},
-		{"single_wildcard_not_sole", []string{"*"}, "", false},
+		{"single", []string{"production"}, "production", true},
 		{"multi", []string{"staging", "production"}, "", false},
-		{"wildcard_mixed", []string{"staging", "*"}, "", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -81,27 +57,6 @@ func TestEnvScope_SoleEnv(t *testing.T) {
 	}
 }
 
-func TestEnvScope_IsLegacyWildcard(t *testing.T) {
-	cases := []struct {
-		name    string
-		allowed []string
-		want    bool
-	}{
-		{"exactly_wildcard", []string{"*"}, true},
-		{"empty", nil, false},
-		{"single_non_wildcard", []string{"production"}, false},
-		{"wildcard_mixed", []string{"*", "production"}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := EnvScope{Allowed: tc.allowed}.IsLegacyWildcard()
-			if got != tc.want {
-				t.Errorf("IsLegacyWildcard() with %v = %v, want %v", tc.allowed, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestEnvScope_Mode(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -109,10 +64,8 @@ func TestEnvScope_Mode(t *testing.T) {
 		want    string
 	}{
 		{"empty", nil, "denied"},
-		{"legacy_wildcard", []string{"*"}, "legacy_wildcard"},
 		{"single", []string{"production"}, "single"},
 		{"multi", []string{"staging", "production"}, "multi"},
-		{"wildcard_mixed_counts_as_multi", []string{"*", "staging"}, "multi"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

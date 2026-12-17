@@ -13,7 +13,7 @@ import (
 // ---------------------------------------------------------------------------
 
 func LogsPerformance(ctx context.Context, args map[string]any, deps LogsDeps) (*CallToolResult, error) {
-	// Window (default: 24h). Accepts since / time_range / timeframe.
+	// Window (default: 24h).
 	start, _, err := ResolveWindow(args, "24h")
 	if err != nil {
 		return NewToolResultError(err.Error()), nil

@@ -155,8 +155,8 @@ func TestE2E_HappyPath(t *testing.T) {
 
 		// logs
 		{"logs", "search", map[string]any{"query": "error"}},
-		{"logs", "stats", map[string]any{"time_range": "1h", "group_by": "level"}},
-		{"logs", "summary", map[string]any{"time_range": "1h"}},
+		{"logs", "stats", map[string]any{"since": "1h", "group_by": "level"}},
+		{"logs", "summary", map[string]any{"since": "1h"}},
 		{"logs", "performance", nil},
 
 		// errors
@@ -484,8 +484,8 @@ func TestE2E_ResponsesAreValidJSON(t *testing.T) {
 		{"overview", "status", nil},
 		{"overview", "diagnose", nil},
 		{"overview", "settings", nil},
-		{"logs", "stats", map[string]any{"time_range": "1h", "group_by": "level"}},
-		{"logs", "summary", map[string]any{"time_range": "1h"}},
+		{"logs", "stats", map[string]any{"since": "1h", "group_by": "level"}},
+		{"logs", "summary", map[string]any{"since": "1h"}},
 		{"watches", "status", nil},
 		{"setup", "status", nil},
 		{"admin", "settings", nil},
@@ -563,7 +563,7 @@ func TestE2E_ConcurrentDispatch(t *testing.T) {
 		{"overview", "status", nil},
 		{"overview", "triage", nil},
 		{"logs", "search", map[string]any{"query": "test"}},
-		{"logs", "stats", map[string]any{"time_range": "1h"}},
+		{"logs", "stats", map[string]any{"since": "1h"}},
 		{"errors", "list", nil},
 		{"errors", "ranking", nil},
 		{"watches", "status", nil},
@@ -666,12 +666,12 @@ func TestE2E_LogsSearch_WithFilters(t *testing.T) {
 		{"query only", map[string]any{"query": "error"}},
 		{"service filter", map[string]any{"service": "api"}},
 		{"level filter", map[string]any{"level": "error"}},
-		{"time range", map[string]any{"time_range": "24h"}},
+		{"time range", map[string]any{"since": "24h"}},
 		{"combined", map[string]any{
 			"query":      "timeout",
 			"service":    "api",
 			"level":      "error",
-			"time_range": "1h",
+			"since": "1h",
 		}},
 	}
 

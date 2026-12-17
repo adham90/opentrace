@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"time"
 
 	"github.com/adham90/opentrace/internal/connector"
 )
@@ -26,87 +25,6 @@ func HandleAudit(ctx context.Context, d AdminDeps, args map[string]any) (*CallTo
 	}
 
 	return JSONResult(entries)
-}
-
-func HandleNotes(ctx context.Context, d AdminDeps, args map[string]any) (*CallToolResult, error) {
-	if d.AgentNoteStore == nil {
-		return NewToolResultError("AgentNoteStore not configured"), nil
-	}
-
-	entityType := ArgString(args, "entity_type")
-	entityID := ArgString(args, "entity_id")
-	noteText := ArgString(args, "note")
-
-	// If note text is provided, this is an upsert
-	if noteText != "" {
-		if entityType == "" {
-			return NewToolResultError("entity_type is required (query, endpoint, service, healthcheck, error)"), nil
-		}
-		if entityID == "" {
-			return NewToolResultError("entity_id is required"), nil
-		}
-
-		result, err := d.AgentNoteStore.Upsert(ctx, entityType, entityID, noteText)
-		if err != nil {
-			return NewToolResultError(fmt.Sprintf("failed to save note: %v", err)), nil
-		}
-
-		return JSONResult(map[string]any{
-			"entity_type": result.EntityType,
-			"entity_id":   result.EntityID,
-			"note":        result.Note,
-			"updated_at":  result.UpdatedAt.Format(time.RFC3339),
-			"message":     fmt.Sprintf("Note saved for %s '%s'. This will be included in future tool responses.", entityType, entityID),
-		})
-	}
-
-	// If both type and ID given, get a specific note
-	if entityType != "" && entityID != "" {
-		note, err := d.AgentNoteStore.Get(ctx, entityType, entityID)
-		if err != nil {
-			return NewToolResultError(fmt.Sprintf("note not found: %v", err)), nil
-		}
-		return JSONResult(note)
-	}
-
-	// Otherwise, list (optionally filtered by entity_type)
-	notes, err := d.AgentNoteStore.List(ctx, entityType)
-	if err != nil {
-		return NewToolResultError(fmt.Sprintf("failed to list notes: %v", err)), nil
-	}
-
-	if len(notes) == 0 {
-		return EmptyResult("No agent notes found. Use admin with action=notes and a note parameter to save context for future sessions.")
-	}
-
-	return JSONResult(map[string]any{
-		"count": len(notes),
-		"notes": notes,
-	})
-}
-
-func HandleDeleteNote(ctx context.Context, d AdminDeps, args map[string]any) (*CallToolResult, error) {
-	if d.AgentNoteStore == nil {
-		return NewToolResultError("AgentNoteStore not configured"), nil
-	}
-
-	entityType := ArgString(args, "entity_type")
-	if entityType == "" {
-		return NewToolResultError("entity_type is required"), nil
-	}
-	entityID := ArgString(args, "entity_id")
-	if entityID == "" {
-		return NewToolResultError("entity_id is required"), nil
-	}
-
-	if err := d.AgentNoteStore.Delete(ctx, entityType, entityID); err != nil {
-		return NewToolResultError(fmt.Sprintf("failed to delete note: %v", err)), nil
-	}
-
-	return JSONResult(map[string]any{
-		"status":  "deleted",
-		"message": fmt.Sprintf("Note for %s '%s' deleted.", entityType, entityID),
-	})
 }
 
 func HandleAdminActivity(ctx context.Context, d AdminDeps) (*CallToolResult, error) {

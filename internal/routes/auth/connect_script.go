@@ -126,7 +126,7 @@ if [ -n "$NEEDS_SETUP" ]; then
 
   # Environment scope (admin creation only; existing tokens keep their scope).
   # Accepts a comma-separated list. Hit enter for the safe default.
-  read -r -p "  Environments for this token (comma-separated, or * for all) [production]: " ENV_INPUT < /dev/tty
+  read -r -p "  Environments for this token (comma-separated) [production]: " ENV_INPUT < /dev/tty
   if [ -z "$ENV_INPUT" ]; then
     ENV_INPUT="production"
   fi

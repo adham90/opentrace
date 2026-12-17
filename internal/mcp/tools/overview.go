@@ -8,10 +8,6 @@ import (
 	"github.com/adham90/opentrace/pkg/store"
 )
 
-// SessionSummaryCallback is a callback for handling session summary updates.
-// Defined here so overview (read-only) can call it without importing admin.
-type SessionSummaryCallback func(ctx context.Context, args map[string]any) (*CallToolResult, error)
-
 // OverviewDeps holds the stores needed by the overview tool.
 type OverviewDeps struct {
 	LogStore         store.LogStore
@@ -24,7 +20,6 @@ type OverviewDeps struct {
 	AgentNoteStore   store.AgentNoteStore
 	DeployStore      store.DeployStore
 	UserStore        store.UserStore
-	SessionSummary   SessionSummaryCallback
 
 	// CriticalPaths are the money-path patterns from config. Empty means every
 	// item ranks on severity alone.
@@ -63,13 +58,8 @@ func OverviewHandler(d OverviewDeps) ToolHandlerFunc {
 			return HandleOverviewNotes(ctx, d, args)
 		case "delete_note":
 			return HandleOverviewDeleteNote(ctx, d, args)
-		case "session_summary":
-			if d.SessionSummary == nil {
-				return NewToolResultError("session tracking is not enabled"), nil
-			}
-			return d.SessionSummary(ctx, args)
 		default:
-			return NewToolResultError(fmt.Sprintf("unknown action: %s (use status, triage, catchup, diagnose, timeline, investigate, changes, settings, notes, delete_note, session_summary)", action)), nil
+			return NewToolResultError(fmt.Sprintf("unknown action: %s (use status, triage, catchup, diagnose, timeline, investigate, changes, settings, notes, delete_note)", action)), nil
 		}
 	}
 }

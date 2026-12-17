@@ -69,19 +69,14 @@ func ParseSinceOr(s string, fallback time.Duration) time.Time {
 	return t
 }
 
-// GetSinceParam extracts and parses the time-range parameter from MCP tool args,
+// sinceArg is the one argument name that carries a tool's time window.
+const sinceArg = "since"
+
+// GetSinceParam extracts and parses the "since" parameter from MCP tool args,
 // returning the computed absolute time or falling back to now - defaultDuration.
 //
-// For backward compatibility with existing MCP clients, three parameter names
-// are accepted in the following priority order:
-//
-//  1. "since"      — the canonical/preferred name for new tools
-//  2. "time_range" — used by logs_search, logs_stats, logs_summary, logs_context, logs_performance
-//  3. "timeframe"  — used by overview_diagnose
-//
-// When writing new tools, always use "since" as the parameter name and call this
-// helper rather than reading the argument directly. Do NOT rename the legacy
-// parameter names — that would break MCP clients that already use them.
+// Tools read the window through this helper (or its siblings below) rather
+// than reading the argument directly.
 func GetSinceParam(args map[string]any, defaultDuration time.Duration) time.Time {
 	if t, ok := OptionalSinceParam(args); ok {
 		return t
@@ -95,21 +90,31 @@ func GetSinceParam(args map[string]any, defaultDuration time.Duration) time.Time
 // window given" apart from "a window that happens to equal the default", which
 // GetSinceParam cannot express.
 //
-// Accepts the same three names in the same priority order as GetSinceParam:
-// "since" > "time_range" > "timeframe". An unparseable value counts as absent.
+// An unparseable value counts as absent.
 func OptionalSinceParam(args map[string]any) (time.Time, bool) {
-	for _, key := range []string{"since", "time_range", "timeframe"} {
-		v, ok := args[key].(string)
-		if !ok || v == "" {
-			continue
-		}
-		t, err := ParseSince(v)
-		if err != nil {
-			continue
-		}
-		return t, true
+	v, ok := args[sinceArg].(string)
+	if !ok || v == "" {
+		return time.Time{}, false
 	}
-	return time.Time{}, false
+	t, err := ParseSince(v)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// invalidSinceError reports a "since" value that is present but unparseable,
+// or nil when it is absent or valid.
+func invalidSinceError(args map[string]any) error {
+	v, ok := args[sinceArg].(string)
+	if !ok || v == "" {
+		return nil
+	}
+	if _, err := ParseSince(v); err == nil {
+		return nil
+	}
+	return fmt.Errorf(
+		"invalid since %q: use formats like 15m, 6h, 24h, 7d, or an RFC3339 timestamp", v)
 }
 
 // OptionalSinceParamStrict is OptionalSinceParam for tools whose default window
@@ -126,23 +131,14 @@ func OptionalSinceParamStrict(args map[string]any) (time.Time, bool, error) {
 	if t, ok := OptionalSinceParam(args); ok {
 		return t, true, nil
 	}
-	for _, key := range []string{"since", "time_range", "timeframe"} {
-		if v, ok := args[key].(string); ok && v != "" {
-			return time.Time{}, false, fmt.Errorf(
-				"invalid %s %q: use formats like 15m, 6h, 24h, 7d, or an RFC3339 timestamp", key, v)
-		}
-	}
-	return time.Time{}, false, nil
+	return time.Time{}, false, invalidSinceError(args)
 }
 
 // ResolveWindow returns the start of the window a tool should query, plus a
 // label describing it for the response.
 //
-// Every tool here accepts "since", so a caller doesn't have to remember which of
-// the three legacy names a given action happens to read. Several used to take
-// only "time_range" and silently ignore "since", answering a question about the
-// last hour when asked about the last day — and reporting the small answer with
-// no indication the window had been substituted.
+// Every tool reads its window from "since" through this helper, so a caller
+// never gets a substituted default window for a question about another one.
 func ResolveWindow(args map[string]any, defaultWindow string) (since time.Time, label string, err error) {
 	now := time.Now().UTC()
 
@@ -156,10 +152,8 @@ func ResolveWindow(args map[string]any, defaultWindow string) (since time.Time, 
 	// Nothing usable passed. Distinguish "absent" from "present but malformed":
 	// silently falling back on a typo is how a caller ends up reading an
 	// unrelated window's numbers as the answer.
-	for _, key := range []string{"since", "time_range", "timeframe"} {
-		if v, ok := args[key].(string); ok && v != "" {
-			return time.Time{}, "", fmt.Errorf("invalid %s %q: use formats like 15m, 6h, 24h, 7d, or an RFC3339 timestamp", key, v)
-		}
+	if err := invalidSinceError(args); err != nil {
+		return time.Time{}, "", err
 	}
 
 	d, err := ParseTimeRange(defaultWindow)

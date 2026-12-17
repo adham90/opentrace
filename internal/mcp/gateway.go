@@ -95,8 +95,11 @@ const ReadToolName = "opentrace_read"
 
 // mutatingActions lists, per tool, the actions that change state: they resolve
 // or silence errors, create or delete monitoring, reconfigure the instance, or
-// touch the user's database. The read tool refuses them. overview "notes" is
-// deliberately absent: saving a note only writes the agent's own memory.
+// touch the user's database. The read tool refuses them.
+//
+// Two actions that write only the caller's own state are deliberately absent:
+// overview "notes" saves the agent's memory, and overview "catchup" advances
+// the caller's own catch-up cursor (peek=true reads without advancing).
 var mutatingActions = map[string][]string{
 	"admin":        {"update_retention", "update_role", "toggle_active", "delete_user"},
 	"connectors":   {"create", "update", "delete", "test"},
@@ -108,14 +111,52 @@ var mutatingActions = map[string][]string{
 	"watches":      {"create", "delete", "dismiss", "acknowledge"},
 }
 
-// IsMutating reports whether tool/action changes state.
-func IsMutating(tool, action string) bool {
-	for _, a := range mutatingActions[tool] {
-		if a == action {
+// mutatingParams lists, per tool and action, the parameters that turn an
+// otherwise read-only action into a state change. admin "notifications" with
+// none of them lists the channels; with any of them it configures, enables,
+// disables or sends a test through a channel.
+var mutatingParams = map[string]map[string][]string{
+	"admin": {"notifications": {"bot_token", "chat_id", "webhook_url", "enabled", "test"}},
+}
+
+// IsMutating reports whether calling tool/action with args changes state.
+// args are the arguments the inner tool receives (see innerArguments); a
+// parameter in mutatingParams counts as soon as it is present, whatever its
+// value.
+func IsMutating(tool, action string, args map[string]any) bool {
+	if slices.Contains(mutatingActions[tool], action) {
+		return true
+	}
+	for _, p := range mutatingParams[tool][action] {
+		if v, ok := args[p]; ok && v != nil {
 			return true
 		}
 	}
 	return false
+}
+
+// mayMutate reports whether some form of tool/action changes state, for the
+// mutating_actions lists in discover and describe.
+func mayMutate(tool, action string) bool {
+	return slices.Contains(mutatingActions[tool], action) || len(mutatingParams[tool][action]) > 0
+}
+
+// innerArguments builds the arguments the gateway hands the inner tool: params,
+// plus the shared top-level filters, plus the action (the top-level one wins
+// over one inside params).
+func innerArguments(args map[string]any) (action string, params map[string]any) {
+	action, _ = args["action"].(string)
+	params, _ = args["params"].(map[string]any)
+	if params == nil {
+		params = make(map[string]any)
+	}
+	mergeSharedParams(args, params)
+	if action != "" {
+		params["action"] = action
+	} else {
+		action, _ = params["action"].(string)
+	}
+	return action, params
 }
 
 // ReadTool returns the read-only gateway tool. It accepts the same arguments
@@ -146,13 +187,8 @@ func (g *Gateway) ReadHandler() ToolHandlerFunc {
 	return func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := GetArguments(request)
 		toolName, _ := args["tool"].(string)
-		action, _ := args["action"].(string)
-		if action == "" {
-			if params, ok := args["params"].(map[string]any); ok {
-				action, _ = params["action"].(string)
-			}
-		}
-		if IsMutating(toolName, action) {
+		action, params := innerArguments(args)
+		if IsMutating(toolName, action, params) {
 			return NewToolResultError(fmt.Sprintf(
 				"%s(action: %q) changes state, so %s does not run it. Call the \"opentrace\" tool with the same arguments.",
 				toolName, action, ReadToolName)), nil
@@ -207,21 +243,8 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 				toolName, strings.Join(valid, ", "))), nil
 		}
 
-		// Build the inner request arguments.
-		action, _ := args["action"].(string)
-		params, _ := args["params"].(map[string]any)
-		if params == nil {
-			params = make(map[string]any)
-		}
-		mergeSharedParams(args, params)
-		if action != "" {
-			params["action"] = action
-		}
-
+		_, params := innerArguments(args)
 		innerReq := MakeCallToolRequest(toolName, params)
-		// Carry the caller's session through to the inner handler so activity
-		// logging can attribute the call to a real session, not a placeholder.
-		innerReq.Session = request.Session
 
 		result, err := handler(ctx, innerReq)
 		if err != nil {
@@ -230,13 +253,7 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 
 		// Post-processing: quiet mode and detail level.
 		quiet, _ := args["quiet"].(bool)
-		if !quiet {
-			// Also check inside params for backward compat.
-			quiet, _ = params["quiet"].(bool)
-		}
-		detail := requestedDetail(args)
-
-		return g.postProcess(result, quiet, detail), nil
+		return g.postProcess(result, quiet, requestedDetail(args)), nil
 	}
 }
 
@@ -247,14 +264,9 @@ const (
 	detailFull    = "full"
 )
 
-// requestedDetail reads the detail level from the top-level arguments or, for
-// older callers, from inside params.
+// requestedDetail reads the detail level from the top-level arguments.
 func requestedDetail(args map[string]any) string {
-	if d, _ := args["detail"].(string); d != "" {
-		return d
-	}
-	params, _ := args["params"].(map[string]any)
-	d, _ := params["detail"].(string)
+	d, _ := args["detail"].(string)
 	return d
 }
 
@@ -331,7 +343,7 @@ type discoverTool struct {
 func compactDiscoverEntry(e GatewayEntry) discoverTool {
 	t := discoverTool{Name: e.Name, Description: shortDescription(e.Description, e.Actions), Actions: e.Actions}
 	for _, a := range e.Actions {
-		if IsMutating(e.Name, a) {
+		if mayMutate(e.Name, a) {
 			t.Mutating = append(t.Mutating, a)
 		}
 	}
@@ -454,7 +466,7 @@ func describeResponse(e GatewayEntry, actions []string, full bool) map[string]an
 	}
 	var writes []string
 	for _, a := range actions {
-		if IsMutating(e.Name, a) {
+		if mayMutate(e.Name, a) {
 			writes = append(writes, a)
 		}
 	}

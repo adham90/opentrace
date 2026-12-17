@@ -60,31 +60,6 @@ func TestDeployWindowResolvesToken(t *testing.T) {
 	}
 }
 
-// The token must work through every argument name that carries a window,
-// or it silently degrades to the default on the tools using the legacy names.
-func TestDeployWindowResolvesLegacyArgNames(t *testing.T) {
-	for _, key := range []string{"since", "time_range", "timeframe"} {
-		t.Run(key, func(t *testing.T) {
-			ds := mocks.NewDeployStore()
-			at := time.Now().Add(-time.Hour).UTC().Truncate(time.Second)
-			if err := ds.Record(context.Background(), store.Deploy{
-				CommitHash: "c", Environment: "production", FirstSeenAt: at,
-			}); err != nil {
-				t.Fatalf("Record: %v", err)
-			}
-
-			var got map[string]any
-			h := wrapWithDeployWindow(Deps{Stores: store.Stores{DeployStore: ds}}, captureHandler(&got))
-			ctx := envscope.With(context.Background(), envscope.EnvScope{Allowed: []string{"production"}})
-			callWith(t, h, ctx, map[string]any{"action": "search", key: DeployWindowToken})
-
-			if v, _ := got[key].(string); v == DeployWindowToken {
-				t.Fatalf("%s was left unresolved", key)
-			}
-		})
-	}
-}
-
 func TestDeployWindowPassesThroughOtherValues(t *testing.T) {
 	var got map[string]any
 	h := wrapWithDeployWindow(Deps{Stores: store.Stores{DeployStore: mocks.NewDeployStore()}}, captureHandler(&got))

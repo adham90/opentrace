@@ -251,18 +251,18 @@ func TestResources_EmptyScopeIsDenied(t *testing.T) {
 	}
 }
 
-// TestResources_WildcardScopeSeesEverything keeps the legacy wildcard token
-// working.
-func TestResources_WildcardScopeSeesEverything(t *testing.T) {
+// TestResources_StarScopeIsNotAWildcard proves "*" in a token scope grants no
+// environment: there is no wildcard scope, so it sees neither env's data.
+func TestResources_StarScopeIsNotAWildcard(t *testing.T) {
 	deps, _ := scopedDeps()
-	ctx := envscope.With(context.Background(), envscope.EnvScope{Allowed: []string{envscope.WildcardEnv}})
+	ctx := envscope.With(context.Background(), envscope.EnvScope{Allowed: []string{"*"}})
 
 	text, err := readResource(t, serviceStatusHandler(deps), ctx, "opentrace://services/checkout/status")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !strings.Contains(text, "fp-prod-1") || !strings.Contains(text, "fp-staging") {
-		t.Errorf("wildcard token should see all envs: %s", text)
+	if strings.Contains(text, "fp-prod-1") || strings.Contains(text, "fp-staging") {
+		t.Errorf(`a "*" scope must not see any env's data: %s`, text)
 	}
 }
 

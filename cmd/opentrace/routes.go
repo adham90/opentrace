@@ -11,7 +11,7 @@
 // │   chi/middleware.Recoverer   – panic recovery → 500               │
 // │   chi/middleware.RequestID   – X-Request-ID header injection       │
 // │   PrometheusMiddleware       – request duration + count metrics    │
-// │   Compress(5)                – gzip (skipped for /mcp/ SSE)       │
+// │   Compress(5)                – gzip (skipped for /mcp)            │
 // │   MaxBodySize(10 MB)         – global body limit                  │
 // │   ProxyAuth                  – trusted proxy header extraction     │
 // │                                                                    │
@@ -23,10 +23,6 @@
 // │ /mcp/* (Streamable HTTP transport, MCP spec 2025-06-18+):         │
 // │   middleware: apiLimiter, MCPTokenAuth                             │
 // │   POST|GET|DELETE /mcp/*     – MCP Streamable HTTP handler        │
-// │                                                                    │
-// │ /mcp-sse/* (legacy SSE transport, deprecated):                    │
-// │   middleware: apiLimiter, MCPTokenAuth                             │
-// │   *  /mcp-sse/*              – MCP SSE handler                    │
 // │                                                                    │
 // │ /debug/* (admin only):                                             │
 // │   middleware: RequireAdmin                                         │
@@ -56,10 +52,10 @@
 // └─────────────────────────────────────────────────────────────────────┘
 //
 // Adding a new domain module:
-//   1. Create internal/routes/<name>/module.go exporting a server.Module
-//   2. Import the package below and append its Module to the slice
-//   3. The module's Mount func receives the /api chi.Router and *server.Deps
-//      (use deps.APIRouter, deps.RootRouter as needed for route placement)
+//  1. Create internal/routes/<name>/module.go exporting a server.Module
+//  2. Import the package below and append its Module to the slice
+//  3. The module's Mount func receives the /api chi.Router and *server.Deps
+//     (use deps.APIRouter, deps.RootRouter as needed for route placement)
 package main
 
 import (

@@ -353,7 +353,7 @@ OpenTrace exposes its tools through two MCP tools with the same arguments: `open
 
 A call names the tool and action, and passes the common filters — `since`, `service`, `environment`, `query`, `level`, `limit`, `fingerprint`, `user_id`, `trace_id` — as typed top-level arguments; anything else goes in `params`. `tool="describe" action="errors"` (or `"errors.resolve"`) lists every action's parameters with types and which are required. Results are compact by default; `detail="brief"` also cuts every top-level list to three items, and `detail="full"` returns the verbose form.
 
-The HTTP endpoint (`/mcp`, Streamable HTTP) is stateless, so a server restart or deploy never drops a connected agent. The legacy `/mcp-sse` endpoint still works for older `.mcp.json` files.
+The HTTP endpoint (`/mcp`, Streamable HTTP) is stateless, so a server restart or deploy never drops a connected agent.
 
 ### Stdio: `opentrace mcp`
 
@@ -373,7 +373,7 @@ For clients that only speak stdio, `opentrace mcp` runs in one of two modes:
   }
   ```
 
-- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` then picks the user and role. Use this only on the machine that holds the data.
+- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` is still required and picks the user, role and environments; without a valid token it serves no tools. Use this only on the machine that holds the data.
 
 ---
 
@@ -474,7 +474,7 @@ local SQLite-only copy for ad-hoc use.
 - **Go** — single binary, no runtime dependencies, cross-compiled for Linux and macOS
 - **Custom columnar storage** — 45-column format with 6 encoding types (dictionary, sparse, delta, bitpack, varint, zstd). Binary WAL for writes, sealed progressively (every 10 minutes by default, sooner under load) into compressed chunks with per-chunk skip metadata, custom inverted index for FTS.
 - **SQLite** — for platform data (users, watches, error groups, health checks). Not used for log storage.
-- **MCP** — native Model Context Protocol: stateless Streamable HTTP, legacy SSE, and a stdio proxy (`opentrace mcp`)
+- **MCP** — native Model Context Protocol: stateless Streamable HTTP and a stdio proxy (`opentrace mcp`)
 - **Pure Go** — no CGO, no system dependencies, `go build` and ship
 
 ---
