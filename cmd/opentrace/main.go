@@ -36,6 +36,7 @@ import (
 	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
 	logwal "github.com/adham90/opentrace/internal/logstore/wal"
 	mcpserver "github.com/adham90/opentrace/internal/mcp"
+	"github.com/adham90/opentrace/internal/mcpproxy"
 	"github.com/adham90/opentrace/internal/notify"
 	"github.com/adham90/opentrace/internal/oncall"
 	"github.com/adham90/opentrace/internal/safe"
@@ -120,7 +121,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  (none)    Start the server")
 	fmt.Fprintln(w, "  init      Initialize database (first-time setup)")
 	fmt.Fprintln(w, "  serve     Start the server (same as no command)")
-	fmt.Fprintln(w, "  mcp       Start the MCP stdio server")
+	fmt.Fprintln(w, "  mcp       Start the MCP stdio server (proxies to OPENTRACE_URL when set)")
 	fmt.Fprintln(w, "  seed      Initialize sample data")
 	fmt.Fprintln(w, "  backup    Create a database backup")
 	fmt.Fprintln(w, "  restore   Restore database from a backup")
@@ -273,6 +274,11 @@ func runMCP() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	ctx := context.Background()
+	config.LoadEnvFile(".env")
+	if serverURL := os.Getenv("OPENTRACE_URL"); serverURL != "" {
+		return runMCPProxy(ctx, serverURL)
+	}
+
 	deps, logEngine, err := initApp(ctx)
 	if err != nil {
 		return err
@@ -300,6 +306,19 @@ func runMCP() error {
 		Stores:       deps.Stores,
 		WatchMetrics: watchMetrics,
 	})
+}
+
+// runMCPProxy serves MCP on stdio by relaying every message to a running
+// server's /mcp endpoint. It never opens the data directory, so it is safe to
+// run next to (or far from) the server that owns it.
+func runMCPProxy(ctx context.Context, serverURL string) error {
+	token := os.Getenv("OPENTRACE_MCP_TOKEN")
+	if token == "" {
+		return fmt.Errorf("OPENTRACE_URL is set, so opentrace mcp proxies to that server and needs OPENTRACE_MCP_TOKEN (your personal MCP token); unset OPENTRACE_URL to read a local data directory instead")
+	}
+	endpoint := mcpproxy.EndpointFor(serverURL)
+	slog.Info("mcp: proxying stdio to the OpenTrace server", "endpoint", endpoint)
+	return mcpproxy.Run(ctx, mcpproxy.Config{Endpoint: endpoint, Token: token}, os.Stdin, os.Stdout)
 }
 
 // ensureAPIKey guarantees `serve` does not silently accept unauthenticated
