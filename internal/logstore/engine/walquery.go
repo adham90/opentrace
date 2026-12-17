@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"container/heap"
 	"fmt"
 	"strings"
 	"time"
@@ -18,19 +17,21 @@ func searchWALsTop(c *walCache, paths []string, params SearchParams, limit int) 
 	h := &entryTopHeap{asc: params.SortAsc, entries: make([]chunk.Entry, 0, limit)}
 	total := 0
 	forEachWALEntry(c, paths, func(e *chunk.Entry) bool {
-		if matchesParams(e, params) {
-			total++
-			candidate := *e
-			if params.OmitBody && !needsPostReadFilter(params) {
-				candidate.Body = nil
-			}
-			if h.Len() < limit {
-				heap.Push(h, candidate)
-			} else if entryComesBefore(&candidate, &h.entries[0], params.SortAsc) {
-				h.entries[0] = candidate
-				heap.Fix(h, 0)
-			}
+		if !matchesParams(e, params) {
+			return true
 		}
+		total++
+		// Rule a row out against the current worst before copying it: the
+		// entry is 600 bytes, and copying every match of a busy live hour to
+		// keep fifty was most of the cost of a live-hour search.
+		if h.Len() >= limit && !entryComesBefore(e, &h.entries[0], params.SortAsc) {
+			return true
+		}
+		candidate := *e
+		if params.OmitBody && !needsPostReadFilter(params) {
+			candidate.Body = nil
+		}
+		h.offer(candidate, limit)
 		return true
 	})
 	return h.entries, total

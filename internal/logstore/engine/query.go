@@ -73,11 +73,25 @@ func handlerMatches(stored, want string) bool {
 // all tokens must be present, order-independent) to a raw message, so unsealed
 // rows answer a full-text query the same way sealed chunks do.
 func messageMatchesQuery(message, query string) bool {
-	tokens := index.TokenizeUnique(query)
+	return messageMatchesTokens(message, index.TokenizeUnique(query))
+}
+
+// maxFastQueryTokens bounds the query size the allocation-free matcher tracks
+// in a bitmask.
+const maxFastQueryTokens = 64
+
+// messageMatchesTokens is messageMatchesQuery with the query already
+// tokenized. The live hour is matched row by row, and tokenizing every message
+// into a fresh slice and set made a full-text search of a busy live hour the
+// slowest query in the engine; an ASCII message is now matched in place.
+func messageMatchesTokens(message string, tokens []string) bool {
 	if len(tokens) == 0 {
 		// The index yields no postings for such a query and matches nothing;
 		// match nothing here too rather than falling back to substring.
 		return false
+	}
+	if len(tokens) <= maxFastQueryTokens && isASCII(message) {
+		return asciiMessageHasTokens(message, tokens)
 	}
 	have := make(map[string]struct{})
 	for _, t := range index.Tokenize(message) {
@@ -85,6 +99,60 @@ func messageMatchesQuery(message, query string) bool {
 	}
 	for _, t := range tokens {
 		if _, ok := have[t]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// asciiMessageHasTokens applies index.Tokenize's rules — split on anything but
+// letters, digits, '_' and '-', lowercase, drop tokens under two bytes — to an
+// ASCII message without allocating, and reports whether every token occurs.
+func asciiMessageHasTokens(message string, tokens []string) bool {
+	var found uint64
+	all := uint64(1)<<len(tokens) - 1
+	if len(tokens) == maxFastQueryTokens {
+		all = ^uint64(0)
+	}
+	for i := 0; i < len(message); {
+		for i < len(message) && !isTokenByte(message[i]) {
+			i++
+		}
+		start := i
+		for i < len(message) && isTokenByte(message[i]) {
+			i++
+		}
+		if i-start < 2 {
+			continue
+		}
+		word := message[start:i]
+		for k, t := range tokens {
+			if found&(1<<k) == 0 && asciiEqualLower(word, t) {
+				found |= 1 << k
+			}
+		}
+		if found == all {
+			return true
+		}
+	}
+	return false
+}
+
+func isTokenByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-'
+}
+
+// asciiEqualLower reports whether ASCII word lowercases to lower.
+func asciiEqualLower(word, lower string) bool {
+	if len(word) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
 			return false
 		}
 	}

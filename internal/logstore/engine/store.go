@@ -46,6 +46,11 @@ type Store struct {
 	querySem chan struct{}
 
 	opts Options
+
+	// tsRanges remembers the event-time range of sealed chunks whose meta.json
+	// predates ChunkMeta.TsRange, learned from the first scan that decoded
+	// their ts column (chunk path -> [2]int64).
+	tsRanges sync.Map
 }
 
 // NewStore creates and initializes the segmented log store. Start opts from

@@ -44,6 +44,17 @@ type ChunkMeta struct {
 	Index      int      `json:"index"`
 	EntryCount int      `json:"entry_count"`
 	IDRange    [2]int64 `json:"id_range"`
+
+	// Skip metadata (see chunkstats.go). Absent in chunks sealed before it
+	// existed, which are then always scanned.
+
+	// TsRange is the [min, max] event time (Unix ms) of the chunk's rows.
+	TsRange *[2]int64 `json:"ts_range,omitempty"`
+	// Values holds the distinct values of each low-cardinality filter column,
+	// for columns with at most maxChunkValueSet of them in this chunk.
+	Values map[string][]string `json:"values,omitempty"`
+	// Filters names the columns with a Bloom filter in the chunk's .flt sidecar.
+	Filters []string `json:"filters,omitempty"`
 }
 
 // MetaCounts holds pre-computed aggregation counts.
@@ -330,11 +341,16 @@ func writeChunk(segDir string, ci int, entries []chunk.Entry, meta *SegmentMeta)
 		return fmt.Errorf("write index %d: %w", ci, err)
 	}
 
-	meta.Chunks = append(meta.Chunks, ChunkMeta{
+	cm := ChunkMeta{
 		Index:      ci,
 		EntryCount: len(entries),
 		IDRange:    [2]int64{entries[0].ID, entries[len(entries)-1].ID},
-	})
+	}
+	filters := chunkStats(entries, &cm)
+	if err := writeChunkFilters(chunkFilterPath(segDir, ci), filters, cm.Filters); err != nil {
+		return fmt.Errorf("write filters %d: %w", ci, err)
+	}
+	meta.Chunks = append(meta.Chunks, cm)
 	return nil
 }
 
@@ -383,6 +399,10 @@ func CleanIncompleteSeal(segDir string) error {
 		os.Remove(m)
 	}
 	matches, _ = filepath.Glob(filepath.Join(segDir, "chunk_*.idx"))
+	for _, m := range matches {
+		os.Remove(m)
+	}
+	matches, _ = filepath.Glob(filepath.Join(segDir, "chunk_*.flt"))
 	for _, m := range matches {
 		os.Remove(m)
 	}

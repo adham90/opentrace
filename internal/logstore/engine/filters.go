@@ -406,7 +406,7 @@ func matchesParams(e *chunk.Entry, p SearchParams) bool {
 	// sealed chunks. A raw substring match here made one query return different
 	// rows for the live hour than for the sealed hours, and results changed
 	// under the caller at the seal boundary.
-	if p.Query != "" && !messageMatchesQuery(e.Message, p.Query) {
+	if p.Query != "" && !p.messageMatches(e.Message) {
 		return false
 	}
 	if !matchesMetadata(e, p.MetadataFilter) {

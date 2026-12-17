@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
@@ -57,6 +56,27 @@ type SearchParams struct {
 	// OmitBody skips the opaque body column when the caller only needs indexed
 	// summary fields. Body-dependent filters override it for correctness.
 	OmitBody bool
+
+	// queryTokens caches Query's tokens for row-by-row matching (see
+	// prepared); nil means "tokenize on use".
+	queryTokens []string
+}
+
+// prepared returns p with its full-text query tokenized once, so matching it
+// against every live row does not re-tokenize the query per row.
+func (p SearchParams) prepared() SearchParams {
+	if p.Query != "" && p.queryTokens == nil {
+		p.queryTokens = index.TokenizeUnique(p.Query)
+	}
+	return p
+}
+
+// messageMatches applies the full-text query to a raw message.
+func (p *SearchParams) messageMatches(message string) bool {
+	if p.queryTokens != nil {
+		return messageMatchesTokens(message, p.queryTokens)
+	}
+	return messageMatchesQuery(message, p.Query)
 }
 
 // SearchResult holds search results.
@@ -69,6 +89,11 @@ type SearchResult struct {
 	// matching row of every hour in range, which is what that bound exists to
 	// prevent.
 	Total int
+	// TotalIsEstimate reports that the search stopped before scanning every
+	// chunk in range — the page was already final because no remaining chunk
+	// could hold a row that sorts ahead of it — so Total counts only the rows
+	// in the chunks it did scan and is a lower bound.
+	TotalIsEstimate bool
 }
 
 // Search finds log entries matching the given parameters.
@@ -94,72 +119,36 @@ func (s *Store) Search(params SearchParams) (*SearchResult, error) {
 		params.End = &now
 	}
 
-	// Collect results from sealed segments + active WAL
-	var allMatches []chunk.Entry
-	total := 0
-
-	// The final page needs at most offset+limit rows, so each segment can
-	// contribute at most that many candidates to the global top-N. Capping per
-	// segment bounds the merge set instead of materializing every matching row.
-	perSegLimit := params.Offset + params.Limit
-
-	// Query sealed segments with bounded concurrency. A wide time range can match
-	// hundreds of hourly segments; spawning one decompressing goroutine each was
-	// an OOM/CPU vector. Each goroutine is panic-isolated so one corrupt segment
-	// can't crash the server.
+	// The final page needs at most offset+limit rows, so every source — each
+	// sealed chunk and the unsealed WALs — contributes at most that many
+	// candidates to one bounded top-N.
+	need := params.Offset + params.Limit
+	params = params.prepared()
 	segs, walPaths := s.queryView(*params.Start, *params.End)
-	if len(segs) > 0 {
-		results := make([][]chunk.Entry, len(segs))
-		counts := make([]int, len(segs))
-		sem := make(chan struct{}, s.opts.SearchConcurrency)
-		var wg sync.WaitGroup
-		for i, seg := range segs {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(idx int, seg *LoadedSegment) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				defer func() {
-					if r := recover(); r != nil {
-						slog.Error("search: recovered from segment panic", "segment", seg.DirName, "panic", r)
-					}
-				}()
-				entries, err := s.searchSegment(seg, params)
-				if err != nil {
-					slog.Warn("search: segment error", "segment", seg.DirName, "error", err)
-					return
-				}
-				counts[idx] = len(entries)
-				results[idx] = capEntriesByTs(entries, params.SortAsc, perSegLimit)
-			}(i, seg)
-		}
-		wg.Wait()
 
-		for i := range results {
-			total += counts[i]
-			allMatches = append(allMatches, results[i]...)
-		}
+	// Unsealed WALs first (live hour + any seal in progress): they hold the
+	// newest rows, so for the usual newest-first query they fill most of the
+	// page before any sealed chunk is opened.
+	walMatches, total := searchWALsTop(s.walCache, walPaths, params, need)
+	top := &entryTopHeap{asc: params.SortAsc, entries: make([]chunk.Entry, 0, need)}
+	for i := range walMatches {
+		top.offer(walMatches[i], need)
 	}
 
-	// Query unsealed WALs (live hour + any seal in progress).
-	activeMatches, activeTotal := searchWALsTop(s.walCache, walPaths, params, perSegLimit)
-	total += activeTotal
-	allMatches = append(allMatches, activeMatches...)
+	sealedTotal, estimate := s.searchSealed(s.planChunks(segs, params), params, need, top)
+	total += sealedTotal
 
-	// Sort by timestamp with a stable ID tiebreak so pagination is deterministic.
-	sortEntriesByTs(allMatches, params.SortAsc)
-
-	// Apply offset and limit.
-	if params.Offset > 0 && params.Offset < len(allMatches) {
-		allMatches = allMatches[params.Offset:]
-	} else if params.Offset >= len(allMatches) {
-		allMatches = nil
+	page := top.entries
+	sortEntriesByTs(page, params.SortAsc)
+	if params.Offset >= len(page) {
+		page = nil
+	} else {
+		page = page[params.Offset:]
 	}
-	if len(allMatches) > params.Limit {
-		allMatches = allMatches[:params.Limit]
+	if len(page) > params.Limit {
+		page = page[:params.Limit]
 	}
-
-	return &SearchResult{Entries: allMatches, Total: total}, nil
+	return &SearchResult{Entries: page, Total: total, TotalIsEstimate: estimate}, nil
 }
 
 // sortEntriesByTs sorts by timestamp (asc/desc per asc), breaking ties by ID so
@@ -180,30 +169,21 @@ func entryComesBefore(a, b *chunk.Entry, asc bool) bool {
 	return a.ID < b.ID
 }
 
-// capEntriesByTs returns at most max entries — the most relevant by timestamp
-// order — so a single segment can't contribute an unbounded slice to the merge.
-func capEntriesByTs(entries []chunk.Entry, asc bool, max int) []chunk.Entry {
-	if max <= 0 || len(entries) <= max {
-		return entries
-	}
-	sortEntriesByTs(entries, asc)
-	return entries[:max]
-}
-
+// searchSegment returns every row of a sealed segment matching params, at most
+// offset+limit per chunk when a limit is set.
 func (s *Store) searchSegment(seg *LoadedSegment, params SearchParams) ([]chunk.Entry, error) {
 	var allResults []chunk.Entry
-
-	for _, cm := range seg.Meta.Chunks {
-		chunkPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.col", cm.Index))
-		idxPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.idx", cm.Index))
-
-		entries, err := s.searchChunk(chunkPath, idxPath, cm.EntryCount, params)
+	for i := range seg.Meta.Chunks {
+		cm := &seg.Meta.Chunks[i]
+		if !s.chunkMayMatch(seg, cm, params) {
+			continue
+		}
+		entries, _, err := s.searchChunk(seg, cm, params)
 		if err != nil {
 			return nil, fmt.Errorf("search chunk %d: %w", cm.Index, err)
 		}
 		allResults = append(allResults, entries...)
 	}
-
 	return allResults, nil
 }
 
@@ -277,10 +257,12 @@ func openChunkRows(cache *columnCache, indexes *index.Cache, chunkPath, idxPath 
 // params must not carry a filter that only a materialized row can decide
 // (needsPostReadFilter); callers that need one must use searchSegment.
 func (s *Store) scanSegment(seg *LoadedSegment, params SearchParams, visit func(cols *chunkColumns, rows []int) error) error {
-	for _, cm := range seg.Meta.Chunks {
-		chunkPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.col", cm.Index))
-		idxPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.idx", cm.Index))
-
+	for i := range seg.Meta.Chunks {
+		cm := &seg.Meta.Chunks[i]
+		if !s.chunkMayMatch(seg, cm, params) {
+			continue
+		}
+		chunkPath, idxPath := chunkFilePaths(seg, cm)
 		r, cols, rows, err := openChunkRows(s.columns, s.indexes, chunkPath, idxPath, params)
 		if err != nil {
 			return fmt.Errorf("scan chunk %d: %w", cm.Index, err)
@@ -297,19 +279,26 @@ func (s *Store) scanSegment(seg *LoadedSegment, params SearchParams, visit func(
 	return nil
 }
 
-func (s *Store) searchChunk(chunkPath, idxPath string, entryCount int, params SearchParams) ([]chunk.Entry, error) {
+// searchChunk returns the rows of one sealed chunk matching params — at most
+// offset+limit of them, the first in the caller's sort order, when a limit is
+// set — and how many rows matched before that cap (a lower bound when a
+// post-read filter stopped the scan early).
+func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchParams) ([]chunk.Entry, int, error) {
+	chunkPath, idxPath := chunkFilePaths(seg, cm)
 	r, cols, matchingRows, err := openChunkRows(s.columns, s.indexes, chunkPath, idxPath, params)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if r == nil {
-		return nil, nil // no full-text matches
+		return nil, 0, nil // no full-text matches
 	}
 	defer r.Close()
+	s.rememberTsRange(cm, chunkPath, cols)
 
 	if len(matchingRows) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
+	matched := len(matchingRows)
 
 	// Read full entries for matching rows, then apply the structured filters that
 	// aren't column-indexed (method/path/tenant_id/min_duration/n_plus_one). The
@@ -328,7 +317,7 @@ func (s *Store) searchChunk(chunkPath, idxPath string, entryCount int, params Se
 	if limit > 0 && len(matchingRows) > limit && !postFilter {
 		matchingRows, err = topRowsByTs(cols, matchingRows, params.SortAsc, limit)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
@@ -342,9 +331,10 @@ func (s *Store) searchChunk(chunkPath, idxPath string, entryCount int, params Se
 	if limit > 0 && postFilter && len(matchingRows) > limit {
 		matchingRows, err = rowsInTsOrder(cols, matchingRows, params.SortAsc)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		return materializeUntil(cols, matchingRows, filterParams, limit, chunkPath, true), nil
+		entries := materializeUntil(cols, matchingRows, filterParams, limit, chunkPath, true)
+		return entries, len(entries), nil
 	}
 
 	entries, err := projectRows(cols, matchingRows, !params.OmitBody)
@@ -352,7 +342,7 @@ func (s *Store) searchChunk(chunkPath, idxPath string, entryCount int, params Se
 		// Never silent: a chunk that can't be decoded is missing data, and the
 		// caller is reading the result as the whole answer.
 		slog.Warn("search: skipped unreadable rows", "chunk", filepath.Base(chunkPath), "rows", len(matchingRows), "error", err)
-		return nil, nil
+		return nil, 0, nil
 	}
 	kept := entries[:0]
 	for i := range entries {
@@ -360,7 +350,10 @@ func (s *Store) searchChunk(chunkPath, idxPath string, entryCount int, params Se
 			kept = append(kept, entries[i])
 		}
 	}
-	return kept, nil
+	if postFilter {
+		matched = len(kept)
+	}
+	return kept, matched, nil
 }
 
 // rowsInTsOrder returns rows sorted by timestamp in the caller's direction, so
