@@ -402,6 +402,8 @@ Server-side environment variables (`.env` file):
 | `OPENTRACE_LISTEN_ADDR` | `127.0.0.1:8080` | HTTP listen address |
 | `OPENTRACE_DATA_DIR` | `~/.opentrace` | Data directory (SQLite + log segments). Put it on a persistent volume. |
 | `OPENTRACE_MEMORY_MB` | 75% of the container limit, else `256` | Memory budget. Every cache, concurrency limit and the Go memory limit are derived from it — the one knob to turn on a bigger box |
+| `OPENTRACE_WAL_SYNC` | `always` | Log WAL durability. `always` fsyncs before every ingest request returns. A duration such as `1s` returns as soon as the bytes are written and fsyncs at most once per interval: a power failure or kernel crash can lose up to that window of acknowledged logs (a process crash cannot). Seal and shutdown always fsync. Max `1m` |
+| `OPENTRACE_LIVE_SEAL_INTERVAL` | `10m` | How often the current hour's logs are written out as indexed chunks (sooner once enough rows wait), so recent-data queries stop scanning the WAL. `off` indexes only at the hourly seal |
 | `OPENTRACE_API_KEY` | _(auto-generated)_ | Bearer token for SDK log ingestion |
 | `OPENTRACE_MAX_QUERY_ROWS` | `500` | Max rows returned from SQL queries |
 | `OPENTRACE_STATEMENT_TIMEOUT_MS` | `5000` | SQL query timeout in milliseconds |
@@ -470,7 +472,7 @@ local SQLite-only copy for ad-hoc use.
 ## How It's Built
 
 - **Go** — single binary, no runtime dependencies, cross-compiled for Linux and macOS
-- **Custom columnar storage** — 45-column format with 6 encoding types (dictionary, sparse, delta, bitpack, varint, zstd). Binary WAL for writes, hourly seal into compressed chunks, custom inverted index for FTS.
+- **Custom columnar storage** — 45-column format with 6 encoding types (dictionary, sparse, delta, bitpack, varint, zstd). Binary WAL for writes, sealed progressively (every 10 minutes by default, sooner under load) into compressed chunks with per-chunk skip metadata, custom inverted index for FTS.
 - **SQLite** — for platform data (users, watches, error groups, health checks). Not used for log storage.
 - **MCP** — native Model Context Protocol: stateless Streamable HTTP, legacy SSE, and a stdio proxy (`opentrace mcp`)
 - **Pure Go** — no CGO, no system dependencies, `go build` and ship

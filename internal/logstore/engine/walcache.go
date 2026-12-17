@@ -13,27 +13,6 @@ import (
 	"github.com/adham90/opentrace/internal/logstore/wal"
 )
 
-// WALCacheMaxEntries caps how many parsed entries one WAL file may keep cached.
-// Past it the file is parsed per query as before, so a pathologically busy hour
-// cannot pin an unbounded slice for the life of the process.
-//
-// At the default this is roughly 120 MB of entry structs plus their bodies, held
-// only for the current hour — the cache is dropped when the hour seals. Lower it
-// (or set it to 0) on a memory-constrained box; the cost is that every query
-// touching the live hour re-parses the WAL from disk, which is what it did
-// before the cache existed.
-//
-// ponytail: one flat cap across the whole cache would be better accounting, but
-// there is only ever the live WAL plus the (usually zero) in-flight seals in
-// here, so a per-file cap is the same number in practice.
-var WALCacheMaxEntries = 200_000
-
-// WALCacheBytes is the process-wide budget for parsed live WAL entries. Entry
-// count is not a memory budget: two batches with the same count can differ by
-// gigabytes when bodies and messages differ. The legacy entry cap remains as a
-// second guard and for compatibility with the existing environment variable.
-var WALCacheBytes int64 = 64 << 20
-
 // walCache holds the parsed contents of the unsealed WAL files.
 //
 // Every query that touches the live hour scans those files, and they were
@@ -46,25 +25,38 @@ var WALCacheBytes int64 = 64 << 20
 // path: rotation renames the live WAL out from under its path, and a new file
 // that had grown past the cached offset would otherwise be read as if it were
 // the tail of the old one.
+//
+// maxBytes is the process-wide budget for parsed entries. Entry count is not a
+// memory budget: two batches with the same count can differ by gigabytes when
+// bodies and messages differ. maxEntries remains as a second, per-file guard
+// (there is only ever the live WAL plus the usually-zero in-flight seals in
+// here) and for compatibility with OPENTRACE_WAL_CACHE_ENTRIES. Either at zero
+// disables caching: every query then streams the live hour from disk.
 type walCache struct {
-	mu    sync.Mutex
-	files map[string]*walCacheFile
-	used  int64
+	mu         sync.Mutex
+	files      map[string]*walCacheFile
+	used       int64
+	maxBytes   int64
+	maxEntries int
 }
 
 type walCacheFile struct {
-	f       *os.File
-	offset  int64 // bytes of f already parsed into entries
-	entries []chunk.Entry
-	bytes   int64
+	f      *os.File
+	offset int64 // bytes of f already parsed into entries
+	// baseRows is the WAL position of entries[0]. Rows before it have been
+	// written out as chunks by a progressive seal and are dropped from the
+	// cache; the file still holds them.
+	baseRows int
+	entries  []chunk.Entry
+	bytes    int64
 	// overBudget marks a file whose parse outgrew the budget. It is streamed
 	// from then on without another parse attempt; the mark lives exactly as
 	// long as this file identity, so the next hour's WAL starts cacheable.
 	overBudget bool
 }
 
-func newWALCache() *walCache {
-	return &walCache{files: make(map[string]*walCacheFile)}
+func newWALCache(maxBytes int64, maxEntries int) *walCache {
+	return &walCache{files: make(map[string]*walCacheFile), maxBytes: maxBytes, maxEntries: maxEntries}
 }
 
 // forEach calls fn for every entry in the WAL at path, stopping early if fn
@@ -82,27 +74,36 @@ func newWALCache() *walCache {
 // Cached entries are shared with concurrent scans and streamed ones are
 // overwritten by the next record, so in both cases fn must not retain the
 // pointer it is handed.
-func (c *walCache) forEach(path string, fn func(e *chunk.Entry) bool) {
-	if entries, ok := c.cached(path); ok {
-		for i := range entries {
+//
+// Only the rows from src.skipRows on are visited: the ones before it are
+// already in chunks the query reads instead. If the cache has dropped rows the
+// query still needs — a progressive seal advanced between the query taking its
+// snapshot and reaching here — the file is streamed from the snapshot's offset;
+// it still holds every row.
+func (c *walCache) forEach(src walSource, fn func(e *chunk.Entry) bool) {
+	if entries, base, ok := c.cached(src); ok && base <= src.skipRows && src.skipRows-base <= len(entries) {
+		for i := src.skipRows - base; i < len(entries); i++ {
 			if !fn(&entries[i]) {
 				return
 			}
 		}
 		return
 	}
-	streamWALFile(path, fn)
+	streamWALFile(src.path, src.offset, fn)
 }
 
-// cached returns the cached parse of path, or ok=false when the file is not
-// cacheable within the budget and should be streamed instead.
-func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
-	if c == nil || WALCacheMaxEntries <= 0 || WALCacheBytes <= 0 {
-		return nil, false
+// cached returns the cached parse of a WAL and the row position of its first
+// entry, or ok=false when the file is not cacheable within the budget and
+// should be streamed instead. A file seen for the first time is parsed from
+// src's offset, so a sealed prefix is never cached.
+func (c *walCache) cached(src walSource) ([]chunk.Entry, int, bool) {
+	if c == nil || c.maxEntries <= 0 || c.maxBytes <= 0 {
+		return nil, 0, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	path := src.path
 	cf := c.files[path]
 	if cf != nil && !cf.sameFileAs(path) {
 		c.removeLocked(path)
@@ -111,14 +112,14 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 	if cf == nil {
 		f, err := os.Open(path)
 		if err != nil {
-			return nil, false
+			return nil, 0, false
 		}
-		cf = &walCacheFile{f: f}
+		cf = &walCacheFile{f: f, offset: src.offset, baseRows: src.skipRows}
 		c.files[path] = cf
 		c.evictDeletedLocked(path)
 	}
 	if cf.overBudget {
-		return nil, false
+		return nil, 0, false
 	}
 
 	// Decide against the budget *before* parsing, not after. Checking only the
@@ -129,9 +130,9 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 	// On-disk bytes under-count the parsed size (bodies decompress), so this is
 	// a floor: anything it admits is still re-checked below.
 	if size, err := cf.f.Stat(); err == nil {
-		if pending := size.Size() - cf.offset; c.used+pending > WALCacheBytes {
+		if pending := size.Size() - cf.offset; c.used+pending > c.maxBytes {
 			c.dropOverBudgetLocked(cf)
-			return nil, false
+			return nil, 0, false
 		}
 	}
 
@@ -142,7 +143,7 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 	// materialized hundreds of MB just to find out it would not be kept.
 	if _, err := cf.f.Seek(cf.offset, io.SeekStart); err != nil {
 		c.removeLocked(path)
-		return nil, false
+		return nil, 0, false
 	}
 	sc := wal.NewScanner(bufio.NewReaderSize(cf.f, walReadBufferBytes))
 	for {
@@ -151,9 +152,9 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 			break
 		}
 		size := entryMemoryBytes(&e)
-		if len(cf.entries) >= WALCacheMaxEntries || c.used+size > WALCacheBytes {
+		if len(cf.entries) >= c.maxEntries || c.used+size > c.maxBytes {
 			c.dropOverBudgetLocked(cf)
-			return nil, false
+			return nil, 0, false
 		}
 		cf.entries = append(cf.entries, e)
 		cf.bytes += size
@@ -164,7 +165,36 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 			"error", err, "wal", filepath.Base(path), "parsed", len(cf.entries))
 	}
 	cf.offset += sc.Consumed()
-	return cf.entries, true
+	return cf.entries, cf.baseRows, true
+}
+
+// trim records that a WAL's first rows (ending at byte offset) are now in
+// chunks, releasing their cached entries. A file that had outgrown the budget
+// gets a fresh start at the new base: the part left to cache is the short
+// unsealed tail, which usually fits.
+func (c *walCache) trim(path string, rows int, offset int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cf, ok := c.files[path]
+	if !ok || rows <= cf.baseRows {
+		return
+	}
+	drop := rows - cf.baseRows
+	if cf.overBudget || drop > len(cf.entries) {
+		c.used -= cf.bytes
+		cf.entries, cf.bytes, cf.overBudget = nil, 0, false
+		cf.offset, cf.baseRows = offset, rows
+		c.used = max(c.used, 0)
+		return
+	}
+	freed := entriesMemoryBytes(cf.entries[:drop])
+	cf.entries = append([]chunk.Entry(nil), cf.entries[drop:]...)
+	cf.baseRows = rows
+	cf.bytes -= freed
+	c.used = max(c.used-freed, 0)
 }
 
 // dropOverBudgetLocked releases a file's parsed entries and marks it to be
@@ -182,12 +212,17 @@ func (c *walCache) dropOverBudgetLocked(cf *walCacheFile) {
 // streamWALFile walks a WAL a record at a time, reusing one entry. Scanner
 // copies every string and body into the destination (see its doc), so the reuse
 // is safe as long as the callback does not retain the pointer.
-func streamWALFile(path string, fn func(e *chunk.Entry) bool) {
+func streamWALFile(path string, offset int64, fn func(e *chunk.Entry) bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return
 	}
 	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return
+		}
+	}
 
 	sc := wal.NewScanner(bufio.NewReaderSize(f, walReadBufferBytes))
 	var e chunk.Entry

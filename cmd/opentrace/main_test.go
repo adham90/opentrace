@@ -24,7 +24,6 @@ import (
 	"github.com/adham90/opentrace/internal/connector"
 	logadapter "github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/internal/testutil/mocks"
 	"github.com/adham90/opentrace/pkg/server"
 	"github.com/adham90/opentrace/pkg/store"
@@ -42,7 +41,7 @@ func TestAppStartup(t *testing.T) {
 	}
 
 	dsStore := dbstore.NewDataSourceStore(bunDB)
-	logEngine, _ := engine.NewStore(t.TempDir(), nil, logsingest.PIIConfig{})
+	logEngine, _ := engine.NewStore(t.TempDir(), engine.DefaultOptions())
 	t.Cleanup(func() { logEngine.Close() })
 	logStore := logadapter.New(logEngine)
 	registry := connector.NewRegistry()
@@ -114,7 +113,7 @@ func TestUnixSocketListener(t *testing.T) {
 	}
 
 	dsStore := dbstore.NewDataSourceStore(bunDB)
-	logEngine, _ := engine.NewStore(t.TempDir(), nil, logsingest.PIIConfig{})
+	logEngine, _ := engine.NewStore(t.TempDir(), engine.DefaultOptions())
 	t.Cleanup(func() { logEngine.Close() })
 	logStore := logadapter.New(logEngine)
 	registry := connector.NewRegistry()
@@ -174,7 +173,7 @@ func TestUnixSocketListener_InvalidJSON(t *testing.T) {
 	}
 
 	dsStore := dbstore.NewDataSourceStore(bunDB)
-	logEngine, _ := engine.NewStore(t.TempDir(), nil, logsingest.PIIConfig{})
+	logEngine, _ := engine.NewStore(t.TempDir(), engine.DefaultOptions())
 	t.Cleanup(func() { logEngine.Close() })
 	logStore := logadapter.New(logEngine)
 	registry := connector.NewRegistry()
@@ -245,7 +244,7 @@ func TestDispatchKnownNonServerCommands(t *testing.T) {
 func TestShutdownSealsActiveWAL(t *testing.T) {
 	dir := t.TempDir()
 
-	logEngine, err := engine.NewStore(dir, nil, logsingest.PIIConfig{})
+	logEngine, err := engine.NewStore(dir, engine.DefaultOptions())
 	if err != nil {
 		t.Fatalf("open engine: %v", err)
 	}
@@ -281,7 +280,7 @@ func TestShutdownSealsActiveWAL(t *testing.T) {
 	}
 
 	// Restart against the same data dir: the log must still be searchable.
-	restarted, err := engine.NewStore(dir, nil, logsingest.PIIConfig{})
+	restarted, err := engine.NewStore(dir, engine.DefaultOptions())
 	if err != nil {
 		t.Fatalf("reopen engine: %v", err)
 	}
@@ -326,7 +325,7 @@ func TestUnixSocketOversizedGzip(t *testing.T) {
 	}
 
 	dsStore := dbstore.NewDataSourceStore(bunDB)
-	logEngine, _ := engine.NewStore(t.TempDir(), nil, logsingest.PIIConfig{})
+	logEngine, _ := engine.NewStore(t.TempDir(), engine.DefaultOptions())
 	t.Cleanup(func() { logEngine.Close() })
 	srv := api.NewServer(dsStore, logadapter.New(logEngine), connector.NewRegistry(), nil)
 
@@ -405,7 +404,7 @@ func TestUnixStalledConnectionTimesOut(t *testing.T) {
 	unixReadTimeout = time.Second
 	t.Cleanup(func() { unixReadTimeout = prev })
 
-	logEngine, _ := engine.NewStore(t.TempDir(), nil, logsingest.PIIConfig{})
+	logEngine, _ := engine.NewStore(t.TempDir(), engine.DefaultOptions())
 	t.Cleanup(func() { logEngine.Close() })
 
 	bunDB, err := dbstore.OpenSQLite(":memory:")

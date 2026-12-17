@@ -199,16 +199,12 @@ func TestSizeComparison(t *testing.T) {
 }
 
 func TestRawAndCompressedBodiesRoundTrip(t *testing.T) {
-	originalMode := CompressBodies
-	t.Cleanup(func() { CompressBodies = originalMode })
-
 	want := &chunk.Entry{
 		ID: 1, Ts: 2, ReceivedAt: 3, Level: "info", Service: "api",
 		Message: "body modes", Body: json.RawMessage(`{"token":"value","n":42}`),
 	}
 	for _, compressed := range []bool{true, false} {
-		CompressBodies = compressed
-		encoded := MarshalEntry(want)
+		encoded := AppendEntryWith(nil, want, EncodeOptions{CompressBody: compressed})
 		got, err := UnmarshalEntry(encoded[4:])
 		if err != nil {
 			t.Fatalf("compressed=%v: %v", compressed, err)

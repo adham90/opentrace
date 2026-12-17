@@ -20,7 +20,13 @@ const benchRows = 20000
 // shape a real hour has: most queries straddle sealed chunks and the live WAL.
 func benchStore(tb testing.TB, sealed, live int) (*Store, time.Time) {
 	tb.Helper()
-	s, base := newClockedStoreTB(tb)
+	return benchStoreOpts(tb, sealed, live, DefaultOptions())
+}
+
+// benchStoreOpts is benchStore with explicit store options.
+func benchStoreOpts(tb testing.TB, sealed, live int, opts Options) (*Store, time.Time) {
+	tb.Helper()
+	s, base := newClockedStoreOpts(tb, opts)
 
 	if _, err := s.Ingest(benchEntries(base, sealed)); err != nil {
 		tb.Fatalf("ingest sealed: %v", err)

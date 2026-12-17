@@ -19,7 +19,9 @@ import (
 // gets the same treatment (and same behavior) as the Ruby SDK.
 func TestFlatE2E_SDKToQueryRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	e, err := engine.NewStore(dir, nil, logsingest.DefaultPIIConfig())
+	opts := engine.DefaultOptions()
+	opts.PII = logsingest.DefaultPIIConfig()
+	e, err := engine.NewStore(dir, opts)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

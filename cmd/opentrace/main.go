@@ -36,7 +36,6 @@ import (
 	logadapter "github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
 	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
-	logwal "github.com/adham90/opentrace/internal/logstore/wal"
 	mcpserver "github.com/adham90/opentrace/internal/mcp"
 	"github.com/adham90/opentrace/internal/mcpproxy"
 	"github.com/adham90/opentrace/internal/notify"
@@ -160,7 +159,7 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading config: %w", err)
 	}
-	applyPerformanceConfig(cfg.Performance)
+	logOpts := applyPerformanceConfig(cfg.Performance)
 
 	// Ensure data directory exists
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -194,11 +193,11 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 	// hour don't re-read it. It is dropped when the hour seals; this caps how
 	// much it may hold until then.
 	if n, err := strconv.Atoi(os.Getenv("OPENTRACE_WAL_CACHE_ENTRIES")); err == nil && n >= 0 {
-		engine.WALCacheMaxEntries = n
+		logOpts.WALCacheMaxEntries = n
 		slog.Info("log store WAL cache configured", "max_entries", n)
 	}
 	logDataDir := filepath.Join(cfg.DataDir, "logs")
-	logEngine, err := engine.NewStore(logDataDir, nil, logsingest.DefaultPIIConfig())
+	logEngine, err := engine.NewStore(logDataDir, logOpts)
 	if err != nil {
 		bunDB.Close()
 		return nil, nil, fmt.Errorf("init log store: %w", err)
@@ -221,21 +220,16 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 	}, logEngine, nil
 }
 
-func applyPerformanceConfig(perf config.PerformanceConfig) {
+// applyPerformanceConfig applies the process-wide runtime limits of a resource
+// profile and returns the log store options derived from it.
+func applyPerformanceConfig(perf config.PerformanceConfig) engine.Options {
 	if perf.GOMAXPROCS > 0 {
 		runtime.GOMAXPROCS(perf.GOMAXPROCS)
 	}
 	if perf.MemoryLimitMB > 0 {
 		debug.SetMemoryLimit(int64(perf.MemoryLimitMB) << 20)
 	}
-	engine.ColumnCacheBytes = int64(perf.ColumnCacheMB) << 20
-	engine.WALCacheBytes = int64(perf.WALCacheMB) << 20
-	engine.IndexCacheBytes = int64(perf.IndexCacheMB) << 20
-	engine.SearchConcurrency = perf.SearchConcurrency
-	engine.MaxConcurrentQueries = perf.MaxConcurrentQueries
-	engine.SealChunkEntries = perf.SealChunkEntries
-	engine.MaxScanRows = perf.MaxScanRows
-	logwal.CompressBodies = perf.WALCompressBody
+	opts := logStoreOptions(perf)
 	slog.Info("runtime resource profile configured",
 		"profile", perf.Profile,
 		"memory_mb", perf.MemoryMB,
@@ -247,7 +241,28 @@ func applyPerformanceConfig(perf config.PerformanceConfig) {
 		"search_concurrency", perf.SearchConcurrency,
 		"max_concurrent_queries", perf.MaxConcurrentQueries,
 		"seal_chunk_entries", perf.SealChunkEntries,
+		"wal_sync_interval", perf.WALSyncInterval,
+		"live_seal_interval", perf.LiveSealInterval,
 	)
+	return opts
+}
+
+// logStoreOptions maps a resource profile onto the log store's options.
+func logStoreOptions(perf config.PerformanceConfig) engine.Options {
+	opts := engine.DefaultOptions()
+	opts.PII = logsingest.DefaultPIIConfig()
+	opts.ColumnCacheBytes = int64(perf.ColumnCacheMB) << 20
+	opts.WALCacheBytes = int64(perf.WALCacheMB) << 20
+	opts.IndexCacheBytes = int64(perf.IndexCacheMB) << 20
+	opts.SearchConcurrency = perf.SearchConcurrency
+	opts.MaxConcurrentQueries = perf.MaxConcurrentQueries
+	opts.SealChunkEntries = perf.SealChunkEntries
+	opts.MaxScanRows = perf.MaxScanRows
+	opts.CompressWALBodies = perf.WALCompressBody
+	opts.WALSyncInterval = perf.WALSyncInterval
+	opts.LiveSealInterval = perf.LiveSealInterval
+	opts.LiveSealEntries = perf.LiveSealEntries
+	return opts
 }
 
 // teardownApp shuts an initApp-built process down in dependency order:

@@ -12,7 +12,7 @@ import (
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -369,7 +369,7 @@ func TestStorePrune(t *testing.T) {
 func TestStoreIngestWithPipeline(t *testing.T) {
 	dir := t.TempDir()
 	pii := ingest.DefaultPIIConfig()
-	s, err := NewStore(dir, nil, pii)
+	s, err := NewStore(dir, optionsWithPII(pii))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
