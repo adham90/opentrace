@@ -172,15 +172,16 @@ func (s *Store) SealCurrentHour() error {
 		return nil // nothing to seal
 	}
 
-	return s.sealPending(sealHour, sealPath)
+	return s.sealPending(sealHour, sealPath, count)
 }
 
 // sealPending seals one rotated WAL and swaps it from the pending set to the
 // registered segments atomically, so queries see it in exactly one place.
 //
 // An hour with a progressively sealed prefix keeps it: only the rows after it
-// are written, as further chunks of the same segment.
-func (s *Store) sealPending(hour int64, path string) error {
+// are written, as further chunks of the same segment. rows is the WAL's row
+// count when the caller knows it, or negative.
+func (s *Store) sealPending(hour int64, path string, rows int) error {
 	s.pendingMu.Lock()
 	ls := s.live[hour]
 	s.pendingMu.Unlock()
@@ -191,7 +192,7 @@ func (s *Store) sealPending(hour int64, path string) error {
 	case ls == nil:
 		meta, err = sealWAL(path, hour, s.opts.SealChunkEntries)
 	case ls.walPath == path:
-		meta, err = s.sealLivePrefix(ls)
+		meta, err = s.sealLivePrefix(ls, rows)
 	default:
 		err = fmt.Errorf("hour %s prefix was read from %s, not %s", SegmentDirName(hour), ls.walPath, path)
 	}
@@ -222,7 +223,7 @@ func (s *Store) retryPendingSeals() {
 	s.pendingMu.Unlock()
 
 	for hour, path := range pending {
-		if err := s.sealPending(hour, path); err != nil {
+		if err := s.sealPending(hour, path, -1); err != nil {
 			slog.Error("seal: retry failed", "error", err, "hour", hour)
 		}
 	}
