@@ -17,6 +17,8 @@ type SegmentManager struct {
 	mu       sync.RWMutex
 	dataDir  string
 	segments []*LoadedSegment // sorted by segment hour, ascending
+	// chunkEntries is the physical row-group size recovery seals write.
+	chunkEntries int
 }
 
 // LoadedSegment is a sealed segment loaded into memory (metadata only).
@@ -29,7 +31,13 @@ type LoadedSegment struct {
 
 // NewSegmentManager scans the data directory and loads all sealed segments.
 func NewSegmentManager(dataDir string) (*SegmentManager, error) {
-	sm := &SegmentManager{dataDir: dataDir}
+	return newSegmentManager(dataDir, chunkSize)
+}
+
+// newSegmentManager is NewSegmentManager with the row-group size recovery
+// seals use.
+func newSegmentManager(dataDir string, chunkEntries int) (*SegmentManager, error) {
+	sm := &SegmentManager{dataDir: dataDir, chunkEntries: effectiveSealChunkEntries(chunkEntries)}
 
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
@@ -125,7 +133,7 @@ func (sm *SegmentManager) recoverDir(dirPath, dirName string, currentHour int64)
 		CleanIncompleteSeal(dirPath)
 		for _, walFile := range sealingFiles {
 			slog.Info("segment: re-sealing from WAL", "wal", walFile)
-			if _, err := Seal(walFile, hour); err != nil {
+			if _, err := sealWAL(walFile, hour, sm.chunkEntries); err != nil {
 				slog.Error("segment: re-seal failed", "error", err, "wal", walFile)
 			}
 		}
@@ -148,7 +156,7 @@ func (sm *SegmentManager) recoverDir(dirPath, dirName string, currentHour int64)
 		return
 	}
 	slog.Warn("segment: sealing orphaned active WAL from a previous hour", "dir", dirName)
-	if _, err := Seal(sealingPath, hour); err != nil {
+	if _, err := sealWAL(sealingPath, hour, sm.chunkEntries); err != nil {
 		slog.Error("segment: orphan seal failed", "error", err, "dir", dirName)
 	}
 }

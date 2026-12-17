@@ -1,0 +1,84 @@
+package engine
+
+import "github.com/adham90/opentrace/internal/logstore/ingest"
+
+// Default resource budgets. They are what a Store uses when the caller starts
+// from DefaultOptions and changes nothing — the balanced profile's figures.
+const (
+	defaultWALCacheBytes        int64 = 64 << 20
+	defaultWALCacheMaxEntries         = 200_000
+	defaultIndexCacheBytes      int64 = 16 << 20
+	defaultSearchConcurrency          = 8
+	defaultMaxConcurrentQueries       = 8
+	defaultMaxScanRows                = 500000
+)
+
+// Options configures a Store. Every budget that used to be a package-level
+// variable lives here, so two stores in one process (tests, the CLI next to a
+// server) can no longer reconfigure each other, and nothing has to be set
+// "before the store is opened".
+//
+// Start from DefaultOptions and override fields: NewStore takes each field as
+// given, so a zero cache budget means "disabled", not "default".
+type Options struct {
+	// SamplingRules and PII configure the ingest pipeline.
+	SamplingRules []ingest.SamplingRule
+	PII           ingest.PIIConfig
+
+	// ColumnCacheBytes bounds decoded sealed-chunk columns kept across queries.
+	// Zero disables the cache.
+	ColumnCacheBytes int64
+	// WALCacheBytes and WALCacheMaxEntries bound the parsed live WAL kept
+	// between queries. Entry count is not a memory budget, so both apply.
+	// Either at zero disables the cache; queries then stream the WAL.
+	WALCacheBytes      int64
+	WALCacheMaxEntries int
+	// IndexCacheBytes bounds parsed inverted indexes kept across queries.
+	IndexCacheBytes int64
+
+	// SearchConcurrency bounds how many sealed segments one query scans in
+	// parallel. Values below one are treated as one.
+	SearchConcurrency int
+	// MaxConcurrentQueries bounds whole-query working sets across requests.
+	// Zero leaves them unbounded.
+	MaxConcurrentQueries int
+	// MaxScanRows caps how many rows an aggregate scan may hold at once.
+	MaxScanRows int
+
+	// SealChunkEntries is the physical row-group size for newly sealed
+	// segments. Out-of-range values fall back to the logical chunk size.
+	SealChunkEntries int
+	// CompressWALBodies stores bodies zstd-compressed in the WAL. Both
+	// representations are self-describing and readable either way.
+	CompressWALBodies bool
+}
+
+// DefaultOptions returns the configuration a Store uses out of the box.
+func DefaultOptions() Options {
+	return Options{
+		ColumnCacheBytes:     defaultColumnCacheBytes,
+		WALCacheBytes:        defaultWALCacheBytes,
+		WALCacheMaxEntries:   defaultWALCacheMaxEntries,
+		IndexCacheBytes:      defaultIndexCacheBytes,
+		SearchConcurrency:    defaultSearchConcurrency,
+		MaxConcurrentQueries: defaultMaxConcurrentQueries,
+		MaxScanRows:          defaultMaxScanRows,
+		SealChunkEntries:     chunkSize,
+		CompressWALBodies:    true,
+	}
+}
+
+// normalized clamps values that cannot be honoured literally.
+func (o Options) normalized() Options {
+	if o.SearchConcurrency < 1 {
+		o.SearchConcurrency = 1
+	}
+	if o.MaxConcurrentQueries < 0 {
+		o.MaxConcurrentQueries = 0
+	}
+	if o.MaxScanRows < 1 {
+		o.MaxScanRows = defaultMaxScanRows
+	}
+	o.SealChunkEntries = effectiveSealChunkEntries(o.SealChunkEntries)
+	return o
+}

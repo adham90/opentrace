@@ -32,14 +32,12 @@ func TestCappedWALSearchStopsAtLimit(t *testing.T) {
 
 // TestWALScanHeadroomNeverExceedsTheCap pins the arithmetic the scan paths use
 // to size the live-WAL leg: whatever the segments already contributed, the WAL
-// may not push the total meaningfully past MaxScanRows.
+// may not push the total meaningfully past Options.MaxScanRows.
 func TestWALScanHeadroomNeverExceedsTheCap(t *testing.T) {
-	prev := MaxScanRows
-	MaxScanRows = 1000
-	t.Cleanup(func() { MaxScanRows = prev })
+	const maxScanRows = 1000
 
 	for _, have := range []int{0, 1, 999, 1000, 5000} {
-		room := walScanHeadroom(have)
+		room := walScanHeadroom(have, maxScanRows)
 		if room < 0 {
 			t.Errorf("have=%d gave negative headroom %d", have, room)
 		}
@@ -47,10 +45,10 @@ func TestWALScanHeadroomNeverExceedsTheCap(t *testing.T) {
 		// result truncated; anything beyond that is the cap not binding. It can
 		// only bound what the WAL leg adds — rows the segments already
 		// contributed are the caller's to truncate.
-		if total := have + room; have < MaxScanRows && total > MaxScanRows+1 {
-			t.Errorf("have=%d headroom=%d allows %d rows, cap is %d", have, room, total, MaxScanRows)
+		if total := have + room; have < maxScanRows && total > maxScanRows+1 {
+			t.Errorf("have=%d headroom=%d allows %d rows, cap is %d", have, room, total, maxScanRows)
 		}
-		if have >= MaxScanRows && room != 0 {
+		if have >= maxScanRows && room != 0 {
 			t.Errorf("have=%d is already at the cap but headroom is %d", have, room)
 		}
 	}

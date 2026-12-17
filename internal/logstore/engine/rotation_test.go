@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 )
 
 // TestHourBoundaryNoDataLossOrIDCollision reproduces the critical rotation bug:
@@ -17,7 +16,7 @@ import (
 // survive, stay searchable across the boundary, and keep unique IDs.
 func TestHourBoundaryNoDataLossOrIDCollision(t *testing.T) {
 	dir := t.TempDir()
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

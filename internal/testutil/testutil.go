@@ -12,7 +12,6 @@ import (
 	dbstore "github.com/adham90/opentrace/internal/adapter/sqlite"
 	logadapter "github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
@@ -50,7 +49,7 @@ func SetupTestStores(t *testing.T) (*sql.DB, store.Stores) {
 	bunDB := SetupTestBunDB(t)
 
 	logDir := t.TempDir()
-	logEngine, err := engine.NewStore(logDir, nil, logsingest.PIIConfig{})
+	logEngine, err := engine.NewStore(logDir, engine.DefaultOptions())
 	if err != nil {
 		t.Fatalf("init test log store: %v", err)
 	}

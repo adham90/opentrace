@@ -13,27 +13,6 @@ import (
 	"github.com/adham90/opentrace/internal/logstore/wal"
 )
 
-// WALCacheMaxEntries caps how many parsed entries one WAL file may keep cached.
-// Past it the file is parsed per query as before, so a pathologically busy hour
-// cannot pin an unbounded slice for the life of the process.
-//
-// At the default this is roughly 120 MB of entry structs plus their bodies, held
-// only for the current hour — the cache is dropped when the hour seals. Lower it
-// (or set it to 0) on a memory-constrained box; the cost is that every query
-// touching the live hour re-parses the WAL from disk, which is what it did
-// before the cache existed.
-//
-// ponytail: one flat cap across the whole cache would be better accounting, but
-// there is only ever the live WAL plus the (usually zero) in-flight seals in
-// here, so a per-file cap is the same number in practice.
-var WALCacheMaxEntries = 200_000
-
-// WALCacheBytes is the process-wide budget for parsed live WAL entries. Entry
-// count is not a memory budget: two batches with the same count can differ by
-// gigabytes when bodies and messages differ. The legacy entry cap remains as a
-// second guard and for compatibility with the existing environment variable.
-var WALCacheBytes int64 = 64 << 20
-
 // walCache holds the parsed contents of the unsealed WAL files.
 //
 // Every query that touches the live hour scans those files, and they were
@@ -46,10 +25,19 @@ var WALCacheBytes int64 = 64 << 20
 // path: rotation renames the live WAL out from under its path, and a new file
 // that had grown past the cached offset would otherwise be read as if it were
 // the tail of the old one.
+//
+// maxBytes is the process-wide budget for parsed entries. Entry count is not a
+// memory budget: two batches with the same count can differ by gigabytes when
+// bodies and messages differ. maxEntries remains as a second, per-file guard
+// (there is only ever the live WAL plus the usually-zero in-flight seals in
+// here) and for compatibility with OPENTRACE_WAL_CACHE_ENTRIES. Either at zero
+// disables caching: every query then streams the live hour from disk.
 type walCache struct {
-	mu    sync.Mutex
-	files map[string]*walCacheFile
-	used  int64
+	mu         sync.Mutex
+	files      map[string]*walCacheFile
+	used       int64
+	maxBytes   int64
+	maxEntries int
 }
 
 type walCacheFile struct {
@@ -63,8 +51,8 @@ type walCacheFile struct {
 	overBudget bool
 }
 
-func newWALCache() *walCache {
-	return &walCache{files: make(map[string]*walCacheFile)}
+func newWALCache(maxBytes int64, maxEntries int) *walCache {
+	return &walCache{files: make(map[string]*walCacheFile), maxBytes: maxBytes, maxEntries: maxEntries}
 }
 
 // forEach calls fn for every entry in the WAL at path, stopping early if fn
@@ -97,7 +85,7 @@ func (c *walCache) forEach(path string, fn func(e *chunk.Entry) bool) {
 // cached returns the cached parse of path, or ok=false when the file is not
 // cacheable within the budget and should be streamed instead.
 func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
-	if c == nil || WALCacheMaxEntries <= 0 || WALCacheBytes <= 0 {
+	if c == nil || c.maxEntries <= 0 || c.maxBytes <= 0 {
 		return nil, false
 	}
 	c.mu.Lock()
@@ -129,7 +117,7 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 	// On-disk bytes under-count the parsed size (bodies decompress), so this is
 	// a floor: anything it admits is still re-checked below.
 	if size, err := cf.f.Stat(); err == nil {
-		if pending := size.Size() - cf.offset; c.used+pending > WALCacheBytes {
+		if pending := size.Size() - cf.offset; c.used+pending > c.maxBytes {
 			c.dropOverBudgetLocked(cf)
 			return nil, false
 		}
@@ -151,7 +139,7 @@ func (c *walCache) cached(path string) ([]chunk.Entry, bool) {
 			break
 		}
 		size := entryMemoryBytes(&e)
-		if len(cf.entries) >= WALCacheMaxEntries || c.used+size > WALCacheBytes {
+		if len(cf.entries) >= c.maxEntries || c.used+size > c.maxBytes {
 			c.dropOverBudgetLocked(cf)
 			return nil, false
 		}

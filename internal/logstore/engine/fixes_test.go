@@ -5,12 +5,11 @@ import (
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 )
 
 func newClockedStore(t *testing.T) (*Store, time.Time) {
 	t.Helper()
-	s, err := NewStore(t.TempDir(), nil, ingest.PIIConfig{})
+	s, err := NewStore(t.TempDir(), DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

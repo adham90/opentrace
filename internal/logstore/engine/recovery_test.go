@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/internal/logstore/wal"
 )
 
@@ -58,7 +57,7 @@ func TestRestartAcrossHourBoundaryRecoversOrphanedWAL(t *testing.T) {
 	entries := walEntries(prevHour, 3, "orphan")
 	writeWAL(t, filepath.Join(prevDir, "active.wal"), entries, nil)
 
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -100,7 +99,7 @@ func TestStartupToleratesTornTail(t *testing.T) {
 	torn := wal.MarshalEntry(&chunk.Entry{Ts: 1, Level: "info", Service: "svc", Message: "torn"})
 	writeWAL(t, filepath.Join(dir, SegmentDirName(hour), "active.wal"), entries, torn[:len(torn)-5])
 
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore must tolerate a torn tail, got: %v", err)
 	}
@@ -414,7 +413,7 @@ func TestSameHourRestartKeepsSealedSegment(t *testing.T) {
 	}
 
 	// First run: ingest ENTRY-A, then seal on shutdown.
-	s1, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s1, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore 1: %v", err)
 	}
@@ -425,7 +424,7 @@ func TestSameHourRestartKeepsSealedSegment(t *testing.T) {
 	s1.Close()
 
 	// Second run, same hour: ingest ENTRY-B and seal again.
-	s2, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s2, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore 2: %v", err)
 	}
@@ -439,7 +438,7 @@ func TestSameHourRestartKeepsSealedSegment(t *testing.T) {
 	s2.Close()
 
 	// Third run: both entries must still be readable.
-	s3, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s3, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore 3: %v", err)
 	}

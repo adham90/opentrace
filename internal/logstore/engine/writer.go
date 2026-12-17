@@ -73,16 +73,25 @@ type WALWriter struct {
 	now func() time.Time
 
 	ring *RingBuffer
+
+	// encode selects the record representation (raw or compressed bodies).
+	encode wal.EncodeOptions
 }
 
-// NewWALWriter creates a new WAL writer.
+// NewWALWriter creates a new WAL writer with default options.
 // dataDir is the base directory (e.g., "data/logs").
 // It opens or creates the WAL file for the current hour.
 func NewWALWriter(dataDir string, ring *RingBuffer) (*WALWriter, error) {
+	return newWALWriter(dataDir, ring, DefaultOptions())
+}
+
+// newWALWriter is NewWALWriter configured from a Store's options.
+func newWALWriter(dataDir string, ring *RingBuffer, opts Options) (*WALWriter, error) {
 	w := &WALWriter{
 		dataDir: dataDir,
 		ring:    ring,
 		now:     func() time.Time { return time.Now().UTC() },
+		encode:  wal.EncodeOptions{CompressBody: opts.CompressWALBodies},
 	}
 	segHour, err := freeSegmentHour(dataDir, SegmentHourFromTime(w.now()))
 	if err != nil {
@@ -180,7 +189,7 @@ func (w *WALWriter) Append(entries []chunk.Entry) ([]chunk.Entry, error) {
 	w.batchBuf = w.batchBuf[:0]
 	for i := range entries {
 		start := len(w.batchBuf)
-		w.batchBuf = wal.AppendEntry(w.batchBuf, &entries[i])
+		w.batchBuf = wal.AppendEntryWith(w.batchBuf, &entries[i], w.encode)
 		normalizeForRing(&entries[i], w.batchBuf[start:])
 	}
 	written, err := w.walFile.Write(w.batchBuf)

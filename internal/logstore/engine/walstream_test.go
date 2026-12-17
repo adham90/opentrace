@@ -36,14 +36,13 @@ func TestStreamedWALScanDoesNotRetainTheHour(t *testing.T) {
 	// A budget of one byte is never satisfiable, so the scan takes the
 	// uncacheable path — the same one a real 90MB hour takes against a 16MB
 	// budget, without building 90MB here.
-	prevBytes := WALCacheBytes
-	WALCacheBytes = 1
-	t.Cleanup(func() { WALCacheBytes = prevBytes })
+	opts := DefaultOptions()
+	opts.WALCacheBytes = 1
 
 	// liveHeapAtEndOfScan walks every record and reports the heap still live when
 	// the last one is handed over, holding nothing itself.
 	liveHeapAtEndOfScan := func(live int) uint64 {
-		s, _ := benchStore(t, 0, live)
+		s, _ := benchStoreOpts(t, 0, live, opts)
 		paths := s.walPaths()
 
 		seen, peak := 0, uint64(0)
@@ -101,9 +100,9 @@ func TestOversizedWALSearchStillCorrect(t *testing.T) {
 		t.Fatalf("cached search: %v", err)
 	}
 
-	prevBytes := WALCacheBytes
-	WALCacheBytes = 1
-	t.Cleanup(func() { WALCacheBytes = prevBytes })
+	s.walCache.mu.Lock()
+	s.walCache.maxBytes = 1
+	s.walCache.mu.Unlock()
 
 	streamed, err := s.Search(params)
 	if err != nil {
@@ -139,10 +138,10 @@ func TestWALCacheStopsParsingAtTheBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	prevBytes := WALCacheBytes
-	WALCacheBytes = info.Size() + 1
-	t.Cleanup(func() { WALCacheBytes = prevBytes })
 	s.walCache.close()
+	s.walCache.mu.Lock()
+	s.walCache.maxBytes = info.Size() + 1
+	s.walCache.mu.Unlock()
 
 	allocs := func(fn func()) uint64 {
 		var before, after runtime.MemStats

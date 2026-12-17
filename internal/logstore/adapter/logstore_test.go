@@ -6,14 +6,13 @@ import (
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
 func newTestAdapter(t *testing.T) *LogStore {
 	t.Helper()
 	dir := t.TempDir()
-	e, err := engine.NewStore(dir, nil, ingest.PIIConfig{})
+	e, err := engine.NewStore(dir, engine.DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

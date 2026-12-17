@@ -17,7 +17,7 @@ import (
 func TestE2E_FullLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	pii := ingest.DefaultPIIConfig()
-	store, err := NewStore(dir, nil, pii)
+	store, err := NewStore(dir, optionsWithPII(pii))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

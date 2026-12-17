@@ -172,8 +172,3 @@ func sizeOfBools(v []*bool) int64 {
 	}
 	return total + perEntryOverhead
 }
-
-// ColumnCacheBytes is the budget used by every new Store. It is a variable so a
-// memory-constrained deployment can lower it (or set it to 0 to disable the
-// cache) before the store is opened.
-var ColumnCacheBytes int64 = defaultColumnCacheBytes

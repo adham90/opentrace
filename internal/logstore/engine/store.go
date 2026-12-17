@@ -52,24 +52,28 @@ type Store struct {
 	// segment concurrency alone still allowed N HTTP requests to each allocate
 	// that many decoders and row buffers at once.
 	querySem chan struct{}
+
+	opts Options
 }
 
-// NewStore creates and initializes the segmented log store.
-func NewStore(dataDir string, samplingRules []ingest.SamplingRule, piiConfig ingest.PIIConfig) (*Store, error) {
+// NewStore creates and initializes the segmented log store. Start opts from
+// DefaultOptions.
+func NewStore(dataDir string, opts Options) (*Store, error) {
+	opts = opts.normalized()
 	ring := NewRingBuffer()
 
-	writer, err := NewWALWriter(dataDir, ring)
+	writer, err := newWALWriter(dataDir, ring, opts)
 	if err != nil {
 		return nil, fmt.Errorf("init WAL writer: %w", err)
 	}
 
-	segments, err := NewSegmentManager(dataDir)
+	segments, err := newSegmentManager(dataDir, opts.SealChunkEntries)
 	if err != nil {
 		writer.Close()
 		return nil, fmt.Errorf("init segment manager: %w", err)
 	}
 
-	pipeline := ingest.NewPipeline(samplingRules, piiConfig)
+	pipeline := ingest.NewPipeline(opts.SamplingRules, opts.PII)
 
 	s := &Store{
 		dataDir:      dataDir,
@@ -78,12 +82,13 @@ func NewStore(dataDir string, samplingRules []ingest.SamplingRule, piiConfig ing
 		ring:         ring,
 		pipeline:     pipeline,
 		pendingSeals: make(map[int64]string),
-		walCache:     newWALCache(),
-		columns:      newColumnCache(ColumnCacheBytes),
-		indexes:      index.NewCache(IndexCacheBytes),
+		walCache:     newWALCache(opts.WALCacheBytes, opts.WALCacheMaxEntries),
+		columns:      newColumnCache(opts.ColumnCacheBytes),
+		indexes:      index.NewCache(opts.IndexCacheBytes),
+		opts:         opts,
 	}
-	if MaxConcurrentQueries > 0 {
-		s.querySem = make(chan struct{}, MaxConcurrentQueries)
+	if opts.MaxConcurrentQueries > 0 {
+		s.querySem = make(chan struct{}, opts.MaxConcurrentQueries)
 	}
 	return s, nil
 }
@@ -148,7 +153,7 @@ func (s *Store) SealCurrentHour() error {
 // sealPending seals one rotated WAL and swaps it from the pending set to the
 // registered segments atomically, so queries see it in exactly one place.
 func (s *Store) sealPending(hour int64, path string) error {
-	meta, err := Seal(path, hour)
+	meta, err := sealWAL(path, hour, s.opts.SealChunkEntries)
 	if err != nil {
 		// Keep it pending: still queryable, and retried on the next seal tick.
 		return fmt.Errorf("seal: %w", err)
@@ -286,7 +291,7 @@ func (s *Store) Search(params SearchParams) (*SearchResult, error) {
 	if len(segs) > 0 {
 		results := make([][]chunk.Entry, len(segs))
 		counts := make([]int, len(segs))
-		sem := make(chan struct{}, SearchConcurrency)
+		sem := make(chan struct{}, s.opts.SearchConcurrency)
 		var wg sync.WaitGroup
 		for i, seg := range segs {
 			wg.Add(1)
@@ -336,15 +341,6 @@ func (s *Store) Search(params SearchParams) (*SearchResult, error) {
 
 	return &SearchResult{Entries: allMatches, Total: total}, nil
 }
-
-// SearchConcurrency bounds how many sealed segments one query scans in
-// parallel. MaxConcurrentQueries bounds the number of such working sets.
-// Configure both before opening a Store.
-var (
-	SearchConcurrency          = 8
-	MaxConcurrentQueries       = 8
-	IndexCacheBytes      int64 = 16 << 20
-)
 
 // sortEntriesByTs sorts by timestamp (asc/desc per asc), breaking ties by ID so
 // results are deterministic across pages (equal-timestamp rows don't reorder).

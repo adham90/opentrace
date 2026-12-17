@@ -9,25 +9,24 @@ import (
 	"github.com/adham90/opentrace/internal/logstore/chunk"
 )
 
-// MaxScanRows bounds how many matching rows a whole-range scan will hold in
-// memory. Sorting "slowest first" or averaging over a range is only correct if
-// the whole range is examined, but it must not be able to OOM the server.
-// MaxScanRows caps how many rows an aggregate scan may hold at once.
+// Options.MaxScanRows bounds how many matching rows a whole-range scan will
+// hold in memory. Sorting "slowest first" or averaging over a range is only
+// correct if the whole range is examined, but it must not be able to OOM the
+// server.
 //
 // It is a memory budget expressed in rows: a chunk.Entry is ~600 bytes before
 // its body, so the old fixed 500k was a ~300MB ceiling — larger than the entire
-// heap on a small deployment, which makes it no cap at all. It is a variable so
-// a profile can size it with the other budgets.
-var MaxScanRows = 500000
+// heap on a small deployment, which makes it no cap at all. A profile sizes it
+// with the other budgets.
 
-// walScanHeadroom is how many more rows the live-WAL leg of a scan may add.
-// Collecting the whole live hour and truncating afterwards allocated the very
-// rows the cap exists to refuse.
-func walScanHeadroom(have int) int {
-	if have >= MaxScanRows {
+// walScanHeadroom is how many more rows the live-WAL leg of a scan may add when
+// the scan is capped at maxRows. Collecting the whole live hour and truncating
+// afterwards allocated the very rows the cap exists to refuse.
+func walScanHeadroom(have, maxRows int) int {
+	if have >= maxRows {
 		return 0
 	}
-	return MaxScanRows - have + 1 // +1 so the caller can still detect overflow
+	return maxRows - have + 1 // +1 so the caller can still detect overflow
 }
 
 // RequestAggregate holds whole-range aggregates for request entries.
@@ -37,14 +36,14 @@ type RequestAggregate struct {
 	TotalSQLCount   float64
 	CacheReads      int
 	CacheHits       int
-	// Truncated reports that the scan hit MaxScanRows and the aggregate covers
+	// Truncated reports that the scan hit Options.MaxScanRows and the aggregate covers
 	// only part of the range.
 	Truncated bool
 }
 
 // collectMatching returns every entry matching params across sealed segments
 // and unsealed WALs, ignoring Limit/Offset. The second result reports that the
-// scan was truncated at MaxScanRows.
+// scan was truncated at Options.MaxScanRows.
 func (s *Store) collectMatching(params SearchParams) ([]chunk.Entry, bool, error) {
 	params = params.withDefaultRange()
 	// A per-segment cap would defeat the point: the answer depends on rows from
@@ -57,7 +56,7 @@ func (s *Store) collectMatching(params SearchParams) ([]chunk.Entry, bool, error
 	var out []chunk.Entry
 	truncated := false
 	for _, seg := range segs {
-		if len(out) >= MaxScanRows {
+		if len(out) >= s.opts.MaxScanRows {
 			truncated = true
 			break
 		}
@@ -69,14 +68,14 @@ func (s *Store) collectMatching(params SearchParams) ([]chunk.Entry, bool, error
 		out = append(out, entries...)
 	}
 	if !truncated {
-		out = append(out, searchWALsCapped(s.walCache, walPaths, params, walScanHeadroom(len(out)))...)
+		out = append(out, searchWALsCapped(s.walCache, walPaths, params, walScanHeadroom(len(out), s.opts.MaxScanRows))...)
 	}
-	if len(out) > MaxScanRows {
-		out = out[:MaxScanRows]
+	if len(out) > s.opts.MaxScanRows {
+		out = out[:s.opts.MaxScanRows]
 		truncated = true
 	}
 	if truncated {
-		slog.Warn("scan: result truncated", "max_rows", MaxScanRows)
+		slog.Warn("scan: result truncated", "max_rows", s.opts.MaxScanRows)
 	}
 	return out, truncated, nil
 }
@@ -141,7 +140,7 @@ func (s *Store) collectMatchingTop(params SearchParams, column string, n int) ([
 	var out []chunk.Entry
 	truncated := false
 	for _, seg := range segs {
-		if len(out) >= MaxScanRows {
+		if len(out) >= s.opts.MaxScanRows {
 			truncated = true
 			break
 		}
@@ -158,14 +157,14 @@ func (s *Store) collectMatchingTop(params SearchParams, column string, n int) ([
 		}
 	}
 	if !truncated {
-		out = append(out, searchWALsCapped(s.walCache, walPaths, scan, walScanHeadroom(len(out)))...)
+		out = append(out, searchWALsCapped(s.walCache, walPaths, scan, walScanHeadroom(len(out), s.opts.MaxScanRows))...)
 	}
-	if len(out) > MaxScanRows {
-		out = out[:MaxScanRows]
+	if len(out) > s.opts.MaxScanRows {
+		out = out[:s.opts.MaxScanRows]
 		truncated = true
 	}
 	if truncated {
-		slog.Warn("scan: result truncated", "max_rows", MaxScanRows)
+		slog.Warn("scan: result truncated", "max_rows", s.opts.MaxScanRows)
 	}
 	return out, truncated, nil
 }
@@ -259,7 +258,7 @@ func (s *Store) AggregateRequests(params SearchParams) (RequestAggregate, error)
 	scanned := 0
 
 	for _, seg := range segs {
-		if scanned >= MaxScanRows {
+		if scanned >= s.opts.MaxScanRows {
 			agg.Truncated = true
 			break
 		}
@@ -321,7 +320,7 @@ func (s *Store) AggregateRequests(params SearchParams) (RequestAggregate, error)
 		})
 	}
 	if agg.Truncated {
-		slog.Warn("scan: result truncated", "max_rows", MaxScanRows)
+		slog.Warn("scan: result truncated", "max_rows", s.opts.MaxScanRows)
 	}
 	return agg, nil
 }

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/internal/logstore/wal"
 )
 
@@ -335,7 +334,7 @@ func TestSearchLatencyReport(t *testing.T) {
 
 func openSearchBenchStore(tb testing.TB, dataDir string) *Store {
 	tb.Helper()
-	s, err := NewStore(dataDir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dataDir, DefaultOptions())
 	if err != nil {
 		tb.Fatalf("NewStore: %v", err)
 	}

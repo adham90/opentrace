@@ -54,7 +54,13 @@ func sealedRequestStore(t testing.TB, n int) (*Store, time.Time) {
 // newClockedStoreTB is newClockedStore for both tests and benchmarks.
 func newClockedStoreTB(t testing.TB) (*Store, time.Time) {
 	t.Helper()
-	s, err := NewStore(t.TempDir(), nil, ingest.PIIConfig{})
+	return newClockedStoreOpts(t, DefaultOptions())
+}
+
+// newClockedStoreOpts is newClockedStoreTB with explicit store options.
+func newClockedStoreOpts(t testing.TB, opts Options) (*Store, time.Time) {
+	t.Helper()
+	s, err := NewStore(t.TempDir(), opts)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -135,4 +141,11 @@ func BenchmarkSearchRequests20k(b *testing.B) {
 			b.Fatalf("SearchRequests: %v", err)
 		}
 	}
+}
+
+// optionsWithPII returns the default options with a PII configuration.
+func optionsWithPII(pii ingest.PIIConfig) Options {
+	opts := DefaultOptions()
+	opts.PII = pii
+	return opts
 }

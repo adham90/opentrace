@@ -28,16 +28,15 @@ type SegmentMeta struct {
 	Dicts         map[string][]string `json:"dictionaries"`
 }
 
-// SealChunkEntries is the physical row-group size for newly sealed segments.
-// It may be smaller than the logical ID chunk size; GetByID resolves through
-// meta.json ID ranges, so existing 50k chunks and new small row groups coexist.
-var SealChunkEntries = chunkSize
-
-func effectiveSealChunkEntries() int {
-	if SealChunkEntries < 1 || SealChunkEntries > chunkSize {
+// effectiveSealChunkEntries resolves the physical row-group size for newly
+// sealed segments. It may be smaller than the logical ID chunk size; GetByID
+// resolves through meta.json ID ranges, so existing 50k chunks and new small
+// row groups coexist.
+func effectiveSealChunkEntries(n int) int {
+	if n < 1 || n > chunkSize {
 		return chunkSize
 	}
-	return SealChunkEntries
+	return n
 }
 
 // ChunkMeta holds info about a single chunk within a segment.
@@ -68,9 +67,14 @@ type HBucket struct {
 	Errors int `json:"errors"`
 }
 
-// Seal reads a WAL file, writes columnar chunks + inverted index + meta.json.
-// This is the 2-pass streaming seal process.
+// Seal reads a WAL file, writes columnar chunks + inverted index + meta.json,
+// using full-size physical chunks. This is the 2-pass streaming seal process.
 func Seal(walPath string, segmentHour int64) (*SegmentMeta, error) {
+	return sealWAL(walPath, segmentHour, chunkSize)
+}
+
+// sealWAL is Seal with an explicit physical row-group size.
+func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta, error) {
 	segDir := filepath.Dir(walPath)
 	segName := SegmentDirName(segmentHour)
 
@@ -95,9 +99,9 @@ func Seal(walPath string, segmentHour int64) (*SegmentMeta, error) {
 		return nil, fmt.Errorf("open WAL: %w", err)
 	}
 
-	acc := newMetaAccumulator(segName)
+	physicalChunkSize := effectiveSealChunkEntries(chunkEntries)
+	acc := newMetaAccumulator(segName, physicalChunkSize)
 	sc := wal.NewScanner(bufio.NewReaderSize(f, walReadBufferBytes))
-	physicalChunkSize := effectiveSealChunkEntries()
 	batch := make([]chunk.Entry, 0, physicalChunkSize)
 	total := 0
 	for {
@@ -202,11 +206,11 @@ type metaAccumulator struct {
 	seen     int
 }
 
-func newMetaAccumulator(segName string) *metaAccumulator {
+func newMetaAccumulator(segName string, chunkEntries int) *metaAccumulator {
 	return &metaAccumulator{
 		meta: &SegmentMeta{
 			FormatVersion: 2,
-			ChunkEntries:  effectiveSealChunkEntries(),
+			ChunkEntries:  chunkEntries,
 			Segment:       segName,
 			Counts: MetaCounts{
 				ByLevel:        make(map[string]int),
