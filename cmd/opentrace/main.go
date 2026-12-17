@@ -540,7 +540,7 @@ func run() error {
 		Addr:         deps.Cfg.ListenAddr,
 		Handler:      srv.Handler,
 		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 60 * time.Second, // higher for SSE endpoints
+		WriteTimeout: 60 * time.Second, // streaming handlers clear it per request
 		IdleTimeout:  120 * time.Second,
 	}
 
@@ -741,7 +741,7 @@ func gracefulShutdown(p shutdownParams) {
 	}
 	if p.APIServer != nil {
 		if err := p.APIServer.Shutdown(shutdownCtx); err != nil {
-			slog.Error("SSE shutdown error", "error", err)
+			slog.Error("API server shutdown error", "error", err)
 		}
 	}
 

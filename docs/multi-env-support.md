@@ -188,8 +188,8 @@ The foundation is **mostly built already**.
 {
   "mcpServers": {
     "opentrace": {
-      "type": "sse",
-      "url": "https://opentrace.example.com/mcp-sse",
+      "type": "http",
+      "url": "https://opentrace.example.com/mcp",
       "headers": {"Authorization": "Bearer xyz_token"}
     }
   }
@@ -286,7 +286,7 @@ pkg/store/models_users.go                — AllowedEnvironments []string
 pkg/store/iface_users.go                 — update Create/Update params
 internal/adapter/sqlite/user_store.go    — read/write JSON-encoded column
 internal/mcp/envscope.go                 — NEW: EnvScope type + ctx helpers
-internal/mcp/server.go                   — attach scope to ctx in Serve + SSE
+internal/mcp/server.go                   — attach scope to ctx in Serve + HTTP
 internal/mcp/tools/setup.go              — add env_scope to setup status
 ```
 
@@ -807,7 +807,7 @@ Agent:  [calls errors(action: "list", environment: "production")]
     [x] migration: users.allowed_environments + backfill existing to ["*"]
     [x] User model + bun JSON marshaling
     [x] envscope package: EnvScope, With/From/FromOK, SoleEnv, IsLegacyWildcard
-    [x] wire scope into ctx (Serve + SSE handler)
+    [x] wire scope into ctx (Serve + HTTP handler)
     [x] surface env_scope in setup status (Initialize meta deferred to PR 3)
     [x] tests
 

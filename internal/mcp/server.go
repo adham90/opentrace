@@ -64,8 +64,8 @@ type Deps struct {
 // NewConfiguredServer creates an MCPServer and registers tools based on the
 // access level. When isAdmin is true, both read-only and write tools are
 // registered; otherwise only read-only tools are registered.
-// This is used by both the stdio transport (Serve) and the SSE transport
-// (web server).
+// This is used by both the stdio transport (Serve) and the Streamable HTTP
+// transport (web server).
 func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions) *mcp.Server {
 	name := deps.ServerName
 	if name == "" {
@@ -100,7 +100,7 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 		Resources: &mcp.ResourceCapabilities{ListChanged: false, Subscribe: false},
 	}
 	// Send periodic JSON-RPC pings on every session. Two reasons:
-	//   1. Keeps the underlying TCP/SSE stream warm so intermediaries
+	//   1. Keeps the underlying TCP stream warm so intermediaries
 	//      (Caddy, NAT, Cloudflare, claude-code's own idle timers) don't
 	//      treat a quiet session as dead and cut it.
 	//   2. Detects and closes truly dead sessions (the SDK tears down when
