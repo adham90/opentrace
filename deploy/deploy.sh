@@ -82,6 +82,13 @@ VOLUME_NAME="${SERVER_NAME}-data"
 if hcloud volume describe "$VOLUME_NAME" >/dev/null 2>&1; then
   VOLUME_REUSED=1
   echo "Reusing existing volume $VOLUME_NAME (your previous data comes back)"
+  # A volume can only attach to a server in its own location, so the server
+  # follows the volume rather than failing at create time.
+  VOLUME_LOCATION="$(hcloud volume describe "$VOLUME_NAME" -o format='{{.Location.Name}}')"
+  if [[ -n "$VOLUME_LOCATION" && "$VOLUME_LOCATION" != "$LOCATION" ]]; then
+    echo "Volume $VOLUME_NAME is in $VOLUME_LOCATION; creating the server there instead of $LOCATION"
+    LOCATION="$VOLUME_LOCATION"
+  fi
 else
   VOLUME_REUSED=0
   echo "Creating ${VOLUME_SIZE}GB volume $VOLUME_NAME in $LOCATION..."
@@ -120,7 +127,9 @@ else
 fi
 CLOUD_INIT="${CLOUD_INIT//\$\{DATA_DIR\}/$DATA_DIR}"
 
+# The rendered cloud-init holds the API key: remove it however the script exits.
 TMPFILE=$(mktemp)
+trap 'rm -f "$TMPFILE"' EXIT
 echo "$CLOUD_INIT" > "$TMPFILE"
 
 # ─── Create server ───

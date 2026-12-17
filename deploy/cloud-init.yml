@@ -30,8 +30,14 @@ write_files:
       services:
         app:
           image: ghcr.io/adham90/opentrace:latest
+          # Loopback only: Caddy terminates HTTPS in front of it. Docker
+          # publishes ports around ufw, so "8080:8080" exposed plain HTTP
+          # (and bearer tokens) on the public interface.
           ports:
-            - "8080:8080"
+            - "127.0.0.1:8080:8080"
+          # Room for the final seal and off-box backup upload on shutdown;
+          # Docker's default is 10s before SIGKILL.
+          stop_grace_period: 90s
           volumes:
             - ${DATA_DIR}:/data
           env_file: /opt/opentrace/.env

@@ -7,10 +7,13 @@ set -euo pipefail
 # Keep the data on an attached block volume (Hetzner Volume, DigitalOcean
 # Volume, EBS) so it outlives the server:
 #   curl -fsSL .../install.sh | OPENTRACE_DATA_DIR=/mnt/opentrace-data bash
+#
+# Non-interactive (no terminal): the domain prompt is skipped; pass
+# OPENTRACE_DOMAIN=trace.example.com to set up Caddy HTTPS anyway.
 
 REPO="adham90/opentrace"
 BINARY_NAME="opentrace"
-INSTALL_DIR="/usr/local/bin"
+INSTALL_DIR="${OPENTRACE_INSTALL_DIR:-/usr/local/bin}"
 DATA_DIR="${OPENTRACE_DATA_DIR:-/var/lib/opentrace}"
 SERVICE_NAME="opentrace"
 
@@ -113,21 +116,43 @@ fi
 OPENTRACE_DATA_DIR="${DATA_DIR}" "${INSTALL_DIR}/${BINARY_NAME}" init 2>/dev/null || true
 
 # Data on the server's own root disk is lost when the server is destroyed.
+# An empty answer (a df without --output, e.g. busybox) is "unknown", not a
+# match: comparing two empty strings used to warn on every such system.
 DATA_ON_ROOT_DISK=0
 if [ "$OS" = "linux" ] && command -v df &>/dev/null; then
-  if [ "$(df --output=source "${DATA_DIR}" 2>/dev/null | tail -1)" = "$(df --output=source / 2>/dev/null | tail -1)" ]; then
+  DATA_SOURCE=$(df --output=source "${DATA_DIR}" 2>/dev/null | tail -1 || true)
+  ROOT_SOURCE=$(df --output=source / 2>/dev/null | tail -1 || true)
+  if [ -n "$DATA_SOURCE" ] && [ "$DATA_SOURCE" = "$ROOT_SOURCE" ]; then
     DATA_ON_ROOT_DISK=1
   fi
 fi
 
 # ── Ask for domain (optional, for Caddy HTTPS) ──────────────
+#
+# Under `curl ... | bash` stdin is the script itself, so a plain `read` would
+# swallow the rest of the script as the "domain". Ask on the controlling
+# terminal instead, and skip the prompt when there is none (CI, cloud-init,
+# docker run without -t). OPENTRACE_DOMAIN answers it non-interactively.
 
-DOMAIN=""
-echo ""
-echo "  Do you have a domain pointing to this server?"
-echo "  (e.g., opentrace.yourcompany.com)"
-echo ""
-read -r -p "  Domain (leave empty to skip HTTPS): " DOMAIN
+DOMAIN="${OPENTRACE_DOMAIN:-}"
+if [ -z "$DOMAIN" ]; then
+  if [ -t 0 ]; then
+    PROMPT_INPUT=/dev/stdin
+  elif { : </dev/tty; } 2>/dev/null; then
+    PROMPT_INPUT=/dev/tty
+  else
+    PROMPT_INPUT=""
+  fi
+  if [ -n "$PROMPT_INPUT" ]; then
+    echo ""
+    echo "  Do you have a domain pointing to this server?"
+    echo "  (e.g., opentrace.yourcompany.com)"
+    echo ""
+    read -r -p "  Domain (leave empty to skip HTTPS): " DOMAIN <"$PROMPT_INPUT" || DOMAIN=""
+  else
+    echo "==> No terminal attached; skipping the domain prompt (set OPENTRACE_DOMAIN for HTTPS)"
+  fi
+fi
 
 # ── Install Caddy for HTTPS (if domain provided) ────────────
 
