@@ -3,24 +3,25 @@ package tools
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/adham90/opentrace/internal/connector"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
-// SessionSummaryHandler is a callback for handling session summary updates.
-// This avoids the tools package depending on the mcp package's sessionTracker.
-type SessionSummaryHandler func(ctx context.Context, args map[string]any) (*CallToolResult, error)
-
 // AdminDeps holds the stores needed by the admin tool.
 type AdminDeps struct {
-	SettingsStore          store.SettingsStore
-	UserStore              store.UserStore
-	AuditStore             store.AuditStore
-	AgentNoteStore         store.AgentNoteStore
-	MCPActivityStore       store.MCPActivityStore
-	Registry               *connector.Registry
-	SessionSummaryCallback SessionSummaryHandler // optional, nil-safe
+	SettingsStore    store.SettingsStore
+	UserStore        store.UserStore
+	AuditStore       store.AuditStore
+	MCPActivityStore store.MCPActivityStore
+	Registry         *connector.Registry
+}
+
+// AdminActions are the admin tool's actions, in the order discover lists them.
+var AdminActions = []string{
+	"settings", "update_retention", "users", "update_role", "toggle_active",
+	"delete_user", "audit", "activity", "notifications",
 }
 
 // AdminHandler returns a handler for the consolidated admin tool.
@@ -44,21 +45,12 @@ func AdminHandler(d AdminDeps) ToolHandlerFunc {
 			return HandleDeleteUser(ctx, d, args)
 		case "audit":
 			return HandleAudit(ctx, d, args)
-		case "notes":
-			return HandleNotes(ctx, d, args)
-		case "delete_note":
-			return HandleDeleteNote(ctx, d, args)
 		case "activity":
 			return HandleAdminActivity(ctx, d)
 		case "notifications":
 			return HandleNotifications(ctx, d, args)
-		case "session_summary":
-			if d.SessionSummaryCallback == nil {
-				return NewToolResultError("session tracking is not enabled"), nil
-			}
-			return d.SessionSummaryCallback(ctx, args)
 		default:
-			return NewToolResultError(fmt.Sprintf("unknown action: %s (use settings, update_retention, users, update_role, toggle_active, delete_user, audit, notes, delete_note, activity, session_summary)", action)), nil
+			return NewToolResultError(fmt.Sprintf("unknown action: %s (use %s)", action, strings.Join(AdminActions, ", "))), nil
 		}
 	}
 }

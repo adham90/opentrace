@@ -40,7 +40,7 @@ func SetupHandler(d SetupDeps) ToolHandlerFunc {
 		case "verify":
 			return HandleSetupVerify(ctx, d)
 		default:
-			return NewToolResultError("unknown action: " + action + ". Use: status, detect, guide, verify"), nil
+			return NewToolResultError("unknown action: " + action + ". Use: status, detect, guide, db_guide, verify"), nil
 		}
 	}
 }
