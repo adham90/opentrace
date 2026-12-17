@@ -108,7 +108,7 @@ func dictColumnReader(column string) func(*chunkColumns) ([]string, error) {
 // rows are scanned. Skipping the unsealed hour hid every value that first
 // appeared in it — a service deployed at 10:05 was missing from the service
 // list until the 11:00 seal.
-func (s *Store) distinctDictValues(column string, segs []*LoadedSegment, walPaths []string, start, end time.Time, service, level, environment string) ([]string, error) {
+func (s *Store) distinctDictValues(column string, segs []*LoadedSegment, walPaths []walSource, start, end time.Time, service, level, environment string) ([]string, error) {
 	seen := make(map[string]struct{})
 	params := SearchParams{Start: &start, End: &end, Service: service, Level: level, Env: environment}
 	filtered := service != "" || level != "" || environment != ""

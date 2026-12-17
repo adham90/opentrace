@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
@@ -51,6 +53,16 @@ type Store struct {
 	// predates ChunkMeta.TsRange, learned from the first scan that decoded
 	// their ts column (chunk path -> [2]int64).
 	tsRanges sync.Map
+
+	// live maps an unsealed hour to its progressively sealed prefix (see
+	// liveseal.go). Guarded by pendingMu; extended only under sealMu.
+	live map[int64]*liveSegment
+	// liveRows is how many rows of the writer's current hour are in chunks.
+	liveRows atomic.Int64
+	// liveKick, liveStop and liveDone drive the background live sealer.
+	liveKick chan struct{}
+	liveStop chan struct{}
+	liveDone chan struct{}
 }
 
 // NewStore creates and initializes the segmented log store. Start opts from
@@ -79,6 +91,7 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 		ring:         ring,
 		pipeline:     pipeline,
 		pendingSeals: make(map[int64]string),
+		live:         make(map[int64]*liveSegment),
 		walCache:     newWALCache(opts.WALCacheBytes, opts.WALCacheMaxEntries),
 		columns:      newColumnCache(opts.ColumnCacheBytes),
 		indexes:      index.NewCache(opts.IndexCacheBytes),
@@ -87,11 +100,15 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 	if opts.MaxConcurrentQueries > 0 {
 		s.querySem = make(chan struct{}, opts.MaxConcurrentQueries)
 	}
+	_, walPath := writer.current()
+	clearUncommittedChunks(filepath.Dir(walPath))
+	s.startLiveSealer()
 	return s, nil
 }
 
 // Close shuts down the store gracefully.
 func (s *Store) Close() error {
+	s.stopLiveSealer()
 	s.walCache.close()
 	return s.writer.Close()
 }
@@ -106,6 +123,9 @@ func (s *Store) Ingest(entries []chunk.Entry) ([]chunk.Entry, error) {
 		return nil, nil
 	}
 	written, err := s.writer.Append(processed)
+	if err == nil {
+		s.kickLiveSeal()
+	}
 	if !errors.Is(err, ErrSegmentFull) {
 		return written, err
 	}
@@ -129,7 +149,20 @@ func (s *Store) SealCurrentHour() error {
 	// while the process lives.
 	s.retryPendingSeals()
 
+	// Rotate and publish the rotated file to queries in one step: it is no
+	// longer the active WAL and not yet a segment, so without this the hour is
+	// invisible for the whole (potentially long) duration of the seal — or,
+	// between the rename and the publish, for a moment.
+	s.pendingMu.Lock()
 	sealPath, sealHour, count, err := s.writer.Rotate()
+	if err == nil && count > 0 {
+		s.pendingSeals[sealHour] = sealPath
+		if ls := s.live[sealHour]; ls != nil {
+			ls.walPath = sealPath // same file, renamed: offsets stay valid
+		}
+	}
+	s.pendingMu.Unlock()
+	s.liveRows.Store(0)
 	if err != nil {
 		return fmt.Errorf("rotate WAL: %w", err)
 	}
@@ -137,20 +170,29 @@ func (s *Store) SealCurrentHour() error {
 		return nil // nothing to seal
 	}
 
-	// Publish the rotated file to queries before sealing: it is no longer the
-	// active WAL and not yet a segment, so without this the hour is invisible
-	// for the whole (potentially long) duration of the seal.
-	s.pendingMu.Lock()
-	s.pendingSeals[sealHour] = sealPath
-	s.pendingMu.Unlock()
-
 	return s.sealPending(sealHour, sealPath)
 }
 
 // sealPending seals one rotated WAL and swaps it from the pending set to the
 // registered segments atomically, so queries see it in exactly one place.
+//
+// An hour with a progressively sealed prefix keeps it: only the rows after it
+// are written, as further chunks of the same segment.
 func (s *Store) sealPending(hour int64, path string) error {
-	meta, err := sealWAL(path, hour, s.opts.SealChunkEntries)
+	s.pendingMu.Lock()
+	ls := s.live[hour]
+	s.pendingMu.Unlock()
+
+	var meta *SegmentMeta
+	var err error
+	switch {
+	case ls == nil:
+		meta, err = sealWAL(path, hour, s.opts.SealChunkEntries)
+	case ls.walPath == path:
+		meta, err = s.sealLivePrefix(ls)
+	default:
+		err = fmt.Errorf("hour %s prefix was read from %s, not %s", SegmentDirName(hour), ls.walPath, path)
+	}
 	if err != nil {
 		// Keep it pending: still queryable, and retried on the next seal tick.
 		return fmt.Errorf("seal: %w", err)
@@ -160,6 +202,7 @@ func (s *Store) sealPending(hour int64, path string) error {
 		s.segments.Register(hour, meta)
 	}
 	delete(s.pendingSeals, hour)
+	delete(s.live, hour)
 	s.pendingMu.Unlock()
 	// The rotated WAL is now a segment; nothing will query it by path again, so
 	// release its cached parse instead of pinning a whole hour of entries.

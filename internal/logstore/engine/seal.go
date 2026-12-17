@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
@@ -98,6 +99,12 @@ func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta,
 		return nil, fmt.Errorf("refusing to reseal %s: segment already sealed", segName)
 	}
 
+	// Chunk files without a completion marker are leftovers — of a crashed seal,
+	// or of progressive sealing by a process that has since restarted — and
+	// the WAL being sealed is authoritative for every row in them. Clear them
+	// so a stale chunk this seal does not rewrite cannot linger.
+	removeChunkFiles(segDir)
+
 	// Stream the WAL a chunk at a time rather than loading the hour.
 	//
 	// Seal used to read every record into one slice before writing the first
@@ -161,6 +168,16 @@ func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta,
 		return nil, nil
 	}
 
+	return commitSeal(segDir, walPath, acc)
+}
+
+// commitSeal makes a segment whose chunks are all written durable and
+// complete: meta.json, the completion marker, then the WAL's removal, each step
+// fsynced before the next, so a crash can never lose both the WAL and the
+// segment.
+func commitSeal(segDir, walPath string, acc *metaAccumulator) (*SegmentMeta, error) {
+	segName := acc.meta.Segment
+	total := acc.seen
 	slog.Info("seal: starting", "segment", segName, "entries", total)
 
 	meta := acc.finish()
@@ -297,10 +314,16 @@ func (a *metaAccumulator) add(entries []chunk.Entry) {
 // finish resolves the fields that need the whole segment: the entry count, the
 // ID and time ranges, and the column dictionaries.
 func (a *metaAccumulator) finish() *SegmentMeta {
-	a.meta.EntryCount = a.seen
+	a.resolve(a.meta)
+	return a.meta
+}
+
+// resolve fills meta's whole-segment fields from the rows added so far.
+func (a *metaAccumulator) resolve(meta *SegmentMeta) {
+	meta.EntryCount = a.seen
 	if a.first != nil {
-		a.meta.IDRange = [2]int64{a.first.ID, a.last.ID}
-		a.meta.TimeRange = [2]string{
+		meta.IDRange = [2]int64{a.first.ID, a.last.ID}
+		meta.TimeRange = [2]string{
 			time.UnixMilli(a.first.ReceivedAt).UTC().Format(time.RFC3339),
 			time.UnixMilli(a.last.ReceivedAt).UTC().Format(time.RFC3339),
 		}
@@ -310,9 +333,24 @@ func (a *metaAccumulator) finish() *SegmentMeta {
 		for v := range set {
 			vals = append(vals, v)
 		}
-		a.meta.Dicts[name] = vals
+		meta.Dicts[name] = vals
 	}
-	return a.meta
+}
+
+// snapshot returns an independent copy of the meta for the rows added so far,
+// for publishing a partly sealed hour to queries while sealing continues.
+func (a *metaAccumulator) snapshot() *SegmentMeta {
+	m := *a.meta
+	m.Chunks = append([]ChunkMeta(nil), a.meta.Chunks...)
+	m.Counts = MetaCounts{
+		ByLevel:        maps.Clone(a.meta.Counts.ByLevel),
+		ByService:      maps.Clone(a.meta.Counts.ByService),
+		ByServiceError: maps.Clone(a.meta.Counts.ByServiceError),
+	}
+	m.Histogram = maps.Clone(a.meta.Histogram)
+	m.Dicts = make(map[string][]string, len(a.dictSets))
+	a.resolve(&m)
+	return &m
 }
 
 // writeChunk runs the write pass for one chunk: the columnar file plus its
@@ -394,19 +432,18 @@ func IsSealComplete(segDir string) bool {
 
 // CleanIncompleteSeal removes partial chunk/index files from a failed seal.
 func CleanIncompleteSeal(segDir string) error {
-	matches, _ := filepath.Glob(filepath.Join(segDir, "chunk_*.col"))
-	for _, m := range matches {
-		os.Remove(m)
-	}
-	matches, _ = filepath.Glob(filepath.Join(segDir, "chunk_*.idx"))
-	for _, m := range matches {
-		os.Remove(m)
-	}
-	matches, _ = filepath.Glob(filepath.Join(segDir, "chunk_*.flt"))
-	for _, m := range matches {
-		os.Remove(m)
-	}
+	removeChunkFiles(segDir)
 	os.Remove(filepath.Join(segDir, "meta.json"))
 	os.Remove(filepath.Join(segDir, ".seal_complete"))
 	return nil
+}
+
+// removeChunkFiles deletes a directory's chunk, index and filter files.
+func removeChunkFiles(segDir string) {
+	for _, pattern := range []string{"chunk_*.col", "chunk_*.idx", "chunk_*.flt"} {
+		matches, _ := filepath.Glob(filepath.Join(segDir, pattern))
+		for _, m := range matches {
+			os.Remove(m)
+		}
+	}
 }

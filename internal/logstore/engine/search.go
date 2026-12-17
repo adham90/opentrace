@@ -89,10 +89,10 @@ type SearchResult struct {
 	// matching row of every hour in range, which is what that bound exists to
 	// prevent.
 	Total int
-	// TotalIsEstimate reports that the search stopped before scanning every
-	// chunk in range — the page was already final because no remaining chunk
-	// could hold a row that sorts ahead of it — so Total counts only the rows
-	// in the chunks it did scan and is a lower bound.
+	// TotalIsEstimate reports that Total is a lower bound: the search stopped
+	// before scanning every chunk in range (the page was already final because
+	// no remaining chunk could hold a row that sorts ahead of it), or a
+	// body-dependent filter stopped a chunk's scan at a full page.
 	TotalIsEstimate bool
 }
 
@@ -178,7 +178,7 @@ func (s *Store) searchSegment(seg *LoadedSegment, params SearchParams) ([]chunk.
 		if !s.chunkMayMatch(seg, cm, params) {
 			continue
 		}
-		entries, _, err := s.searchChunk(seg, cm, params)
+		entries, _, _, err := s.searchChunk(seg, cm, params)
 		if err != nil {
 			return nil, fmt.Errorf("search chunk %d: %w", cm.Index, err)
 		}
@@ -281,24 +281,25 @@ func (s *Store) scanSegment(seg *LoadedSegment, params SearchParams, visit func(
 
 // searchChunk returns the rows of one sealed chunk matching params — at most
 // offset+limit of them, the first in the caller's sort order, when a limit is
-// set — and how many rows matched before that cap (a lower bound when a
-// post-read filter stopped the scan early).
-func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchParams) ([]chunk.Entry, int, error) {
+// set — and how many rows matched before that cap. exact is false when a
+// post-read filter stopped the scan at a full page, making matched a lower
+// bound.
+func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchParams) (entries []chunk.Entry, matched int, exact bool, err error) {
 	chunkPath, idxPath := chunkFilePaths(seg, cm)
 	r, cols, matchingRows, err := openChunkRows(s.columns, s.indexes, chunkPath, idxPath, params)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, false, err
 	}
 	if r == nil {
-		return nil, 0, nil // no full-text matches
+		return nil, 0, true, nil // no full-text matches
 	}
 	defer r.Close()
 	s.rememberTsRange(cm, chunkPath, cols)
 
 	if len(matchingRows) == 0 {
-		return nil, 0, nil
+		return nil, 0, true, nil
 	}
-	matched := len(matchingRows)
+	matched = len(matchingRows)
 
 	// Read full entries for matching rows, then apply the structured filters that
 	// aren't column-indexed (method/path/tenant_id/min_duration/n_plus_one). The
@@ -317,7 +318,7 @@ func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchPara
 	if limit > 0 && len(matchingRows) > limit && !postFilter {
 		matchingRows, err = topRowsByTs(cols, matchingRows, params.SortAsc, limit)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
 	}
 
@@ -331,18 +332,18 @@ func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchPara
 	if limit > 0 && postFilter && len(matchingRows) > limit {
 		matchingRows, err = rowsInTsOrder(cols, matchingRows, params.SortAsc)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, false, err
 		}
-		entries := materializeUntil(cols, matchingRows, filterParams, limit, chunkPath, true)
-		return entries, len(entries), nil
+		entries = materializeUntil(cols, matchingRows, filterParams, limit, chunkPath, true)
+		return entries, len(entries), len(entries) < limit, nil
 	}
 
-	entries, err := projectRows(cols, matchingRows, !params.OmitBody)
+	entries, err = projectRows(cols, matchingRows, !params.OmitBody)
 	if err != nil {
 		// Never silent: a chunk that can't be decoded is missing data, and the
 		// caller is reading the result as the whole answer.
 		slog.Warn("search: skipped unreadable rows", "chunk", filepath.Base(chunkPath), "rows", len(matchingRows), "error", err)
-		return nil, 0, nil
+		return nil, 0, true, nil
 	}
 	kept := entries[:0]
 	for i := range entries {
@@ -353,7 +354,7 @@ func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchPara
 	if postFilter {
 		matched = len(kept)
 	}
-	return kept, matched, nil
+	return kept, matched, true, nil
 }
 
 // rowsInTsOrder returns rows sorted by timestamp in the caller's direction, so

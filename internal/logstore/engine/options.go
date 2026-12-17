@@ -1,6 +1,10 @@
 package engine
 
-import "github.com/adham90/opentrace/internal/logstore/ingest"
+import (
+	"time"
+
+	"github.com/adham90/opentrace/internal/logstore/ingest"
+)
 
 // Default resource budgets. They are what a Store uses when the caller starts
 // from DefaultOptions and changes nothing — the balanced profile's figures.
@@ -51,6 +55,17 @@ type Options struct {
 	// CompressWALBodies stores bodies zstd-compressed in the WAL. Both
 	// representations are self-describing and readable either way.
 	CompressWALBodies bool
+
+	// LiveSealInterval enables progressive sealing of the unsealed hour (see
+	// liveseal.go): its rows are written out as indexed chunks at least this
+	// often, so queries over recent data stop scanning the WAL row by row.
+	// Zero disables it; the hour is then indexed only by the hourly seal.
+	// DefaultOptions leaves it off so an embedded store starts no background
+	// work unasked; the server turns it on (OPENTRACE_LIVE_SEAL_INTERVAL).
+	LiveSealInterval time.Duration
+	// LiveSealEntries seals early once this many rows are waiting. Zero means
+	// min(SealChunkEntries, 16384).
+	LiveSealEntries int
 }
 
 // DefaultOptions returns the configuration a Store uses out of the box.
@@ -80,5 +95,11 @@ func (o Options) normalized() Options {
 		o.MaxScanRows = defaultMaxScanRows
 	}
 	o.SealChunkEntries = effectiveSealChunkEntries(o.SealChunkEntries)
+	if o.LiveSealEntries <= 0 {
+		o.LiveSealEntries = min(o.SealChunkEntries, defaultLiveSealEntries)
+	}
+	if o.LiveSealInterval < 0 {
+		o.LiveSealInterval = 0
+	}
 	return o
 }

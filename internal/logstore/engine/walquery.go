@@ -10,7 +10,7 @@ import (
 
 // searchWALs scans the given WAL files (live + sealing-in-progress) for entries
 // matching params.
-func searchWALsTop(c *walCache, paths []string, params SearchParams, limit int) ([]chunk.Entry, int) {
+func searchWALsTop(c *walCache, paths []walSource, params SearchParams, limit int) ([]chunk.Entry, int) {
 	if limit <= 0 {
 		limit = params.Limit
 	}
@@ -44,7 +44,7 @@ func searchWALsTop(c *walCache, paths []string, params SearchParams, limit int) 
 // The limit is the point: the callers truncated to their row cap only after
 // collecting the whole live hour, so the allocation the cap exists to refuse
 // had already happened by the time it was applied.
-func searchWALsCapped(c *walCache, paths []string, params SearchParams, limit int) []chunk.Entry {
+func searchWALsCapped(c *walCache, paths []walSource, params SearchParams, limit int) []chunk.Entry {
 	if limit <= 0 {
 		return nil
 	}
@@ -82,7 +82,7 @@ func (h *entryTopHeap) Pop() any {
 	return v
 }
 
-func findInWALs(c *walCache, paths []string, id int64) (*chunk.Entry, error) {
+func findInWALs(c *walCache, paths []walSource, id int64) (*chunk.Entry, error) {
 	var found *chunk.Entry
 	forEachWALEntry(c, paths, func(e *chunk.Entry) bool {
 		if e.ID == id {
@@ -105,7 +105,7 @@ func findInWALs(c *walCache, paths []string, id int64) (*chunk.Entry, error) {
 // SDK batch was counted while the hour was live and dropped from the same
 // window once the hour sealed — counts silently changed hours after the fact
 // and never reconciled with Search.
-func countWALsByLevel(c *walCache, paths []string, start, end time.Time, service, environment string) map[string]int {
+func countWALsByLevel(c *walCache, paths []walSource, start, end time.Time, service, environment string) map[string]int {
 	counts := make(map[string]int)
 	forEachWALEntry(c, paths, func(e *chunk.Entry) bool {
 		if !walEntryInScope(e, start, end, service, environment) {
@@ -117,7 +117,7 @@ func countWALsByLevel(c *walCache, paths []string, start, end time.Time, service
 	return counts
 }
 
-func countWALsByService(c *walCache, paths []string, start, end time.Time, environment string) map[string]ServiceCount {
+func countWALsByService(c *walCache, paths []walSource, start, end time.Time, environment string) map[string]ServiceCount {
 	counts := make(map[string]ServiceCount)
 	forEachWALEntry(c, paths, func(e *chunk.Entry) bool {
 		if !walEntryInScope(e, start, end, "", environment) {
@@ -158,7 +158,7 @@ func envMatches(filter, entryEnv string) bool {
 
 // addWALHistogram folds unsealed entries into the minute buckets, honouring the
 // service/level/env filters the caller asked for.
-func addWALHistogram(c *walCache, minuteCounts map[string]HBucket, paths []string, start, end time.Time, f HistogramFilter) {
+func addWALHistogram(c *walCache, minuteCounts map[string]HBucket, paths []walSource, start, end time.Time, f HistogramFilter) {
 	startMs := start.UnixMilli()
 	endMs := end.UnixMilli()
 	forEachWALEntry(c, paths, func(e *chunk.Entry) bool {

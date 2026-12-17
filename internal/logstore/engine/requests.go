@@ -157,7 +157,14 @@ func (s *Store) collectMatchingTop(params SearchParams, column string, n int) ([
 		}
 	}
 	if !truncated {
-		out = append(out, searchWALsCapped(s.walCache, walPaths, scan, walScanHeadroom(len(out), s.opts.MaxScanRows))...)
+		live := searchWALsCapped(s.walCache, walPaths, scan, walScanHeadroom(len(out), s.opts.MaxScanRows))
+		// Sealed rows come back without their body (appendRows); drop it from
+		// live rows too, so a row's answer does not change when its hour is
+		// chunked.
+		for i := range live {
+			live[i].Body = nil
+		}
+		out = append(out, live...)
 	}
 	if len(out) > s.opts.MaxScanRows {
 		out = out[:s.opts.MaxScanRows]

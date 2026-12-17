@@ -132,7 +132,8 @@ func TestOversizedWALSearchStillCorrect(t *testing.T) {
 // whole file, and later queries must stream without parsing it again.
 func TestWALCacheStopsParsingAtTheBudget(t *testing.T) {
 	s, _ := benchStore(t, 0, 4000)
-	path := s.walPaths()[0]
+	src := s.walPaths()[0]
+	path := src.path
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +165,7 @@ func TestWALCacheStopsParsingAtTheBudget(t *testing.T) {
 	})
 
 	var ok bool
-	first := allocs(func() { _, ok = s.walCache.cached(path) })
+	first := allocs(func() { _, _, ok = s.walCache.cached(src) })
 	if ok {
 		t.Fatal("a WAL larger than the budget once parsed must not be cached")
 	}
@@ -172,7 +173,7 @@ func TestWALCacheStopsParsingAtTheBudget(t *testing.T) {
 		t.Errorf("over-budget parse allocated %d bytes, a full parse %d: it did not stop at the budget", first, full)
 	}
 
-	second := allocs(func() { _, ok = s.walCache.cached(path) })
+	second := allocs(func() { _, _, ok = s.walCache.cached(src) })
 	if ok || second > 64<<10 {
 		t.Errorf("second lookup re-parsed an over-budget WAL: cached=%v allocated %d bytes", ok, second)
 	}

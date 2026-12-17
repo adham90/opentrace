@@ -29,11 +29,15 @@ import (
 //	OPENTRACE_SEARCH_BENCH_SPARSE=144   older sparse hours, so a 7d window spans 168 segments
 //	OPENTRACE_SEARCH_BENCH_SPARSE_ROWS=10000
 //	OPENTRACE_SEARCH_BENCH_ITERS=20
+//	OPENTRACE_SEARCH_BENCH_LIVE_SEAL=10m progressive live sealing, as the server
+//	                                    default; "off" leaves the live hour in the WAL
 //	OPENTRACE_SEARCH_BENCH_OUT=path     also write the results as JSON
 const (
 	searchBenchEnv       = "OPENTRACE_SEARCH_BENCH"
 	searchBenchRareEvery = 200003
 	searchBenchLimit     = 50
+	// searchBenchDefaultLiveSeal mirrors the server's OPENTRACE_LIVE_SEAL_INTERVAL default.
+	searchBenchDefaultLiveSeal = 10 * time.Minute
 )
 
 var searchBenchServices = []string{"api", "web", "worker", "checkout", "billing", "search", "auth", "notifier"}
@@ -310,9 +314,13 @@ func TestSearchLatencyReport(t *testing.T) {
 
 	t0 := time.Now()
 	hours := buildSearchBenchSegments(t, dataDir, cfg, liveHour)
-	s := openSearchBenchStore(t, dataDir)
+	s := openSearchBenchStore(t, dataDir, searchBenchLiveSeal(t))
 	ingestSearchBenchLive(t, s, s.writer.SegmentHour(), cfg.rows)
-	t.Logf("built %d sealed hours + %d live rows in %s", len(hours), cfg.rows, time.Since(t0).Round(time.Second))
+	if s.opts.LiveSealInterval > 0 {
+		waitLiveSealCaughtUp(t, s)
+	}
+	t.Logf("built %d sealed hours + %d live rows (%d unchunked) in %s",
+		len(hours), cfg.rows, s.unchunkedRows(), time.Since(t0).Round(time.Second))
 
 	now := time.Now().UTC()
 	var results []searchBenchResult
@@ -332,9 +340,28 @@ func TestSearchLatencyReport(t *testing.T) {
 	}
 }
 
-func openSearchBenchStore(tb testing.TB, dataDir string) *Store {
+// searchBenchLiveSeal is the live-seal interval the report runs with: the
+// server default unless OPENTRACE_SEARCH_BENCH_LIVE_SEAL overrides it.
+func searchBenchLiveSeal(tb testing.TB) time.Duration {
+	raw := os.Getenv(searchBenchEnv + "_LIVE_SEAL")
+	switch raw {
+	case "":
+		return searchBenchDefaultLiveSeal
+	case "off", "0":
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		tb.Fatalf("%s_LIVE_SEAL=%q: %v", searchBenchEnv, raw, err)
+	}
+	return d
+}
+
+func openSearchBenchStore(tb testing.TB, dataDir string, liveSeal time.Duration) *Store {
 	tb.Helper()
-	s, err := NewStore(dataDir, DefaultOptions())
+	opts := DefaultOptions()
+	opts.LiveSealInterval = liveSeal
+	s, err := NewStore(dataDir, opts)
 	if err != nil {
 		tb.Fatalf("NewStore: %v", err)
 	}

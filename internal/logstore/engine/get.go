@@ -22,7 +22,15 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 
 	seg := s.segments.FindSegmentByID(id)
 	if seg == nil {
-		// Not in a sealed segment: try the unsealed WALs.
+		// Not in a sealed segment: the chunked prefix of an unsealed hour, or
+		// failing that the WAL rows after it.
+		if view := s.liveView(hour); view != nil {
+			if _, _, ok := locatePhysicalChunk(view.Meta, id); ok {
+				seg = view
+			}
+		}
+	}
+	if seg == nil {
 		return findInWALs(s.walCache, s.walPaths(), id)
 	}
 

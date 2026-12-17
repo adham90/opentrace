@@ -278,6 +278,22 @@ func (w *WALWriter) ValidBytes() int64 {
 	return atomic.LoadInt64(&w.validBytes)
 }
 
+// current returns the segment hour and WAL path appends go to, read together.
+func (w *WALWriter) current() (hour int64, path string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.segmentHour, w.walPath(w.segmentHour)
+}
+
+// snapshot returns the current hour, its WAL path, the bytes of complete
+// records written to it and how many entries they hold, read together so the
+// byte length and the entry count describe the same prefix of the file.
+func (w *WALWriter) snapshot() (hour int64, path string, size int64, count int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.segmentHour, w.walPath(w.segmentHour), w.fileSize, int(atomic.LoadInt64(&w.entryCount))
+}
+
 // WALPath returns the path to the current active WAL file.
 func (w *WALWriter) WALPath() string {
 	w.mu.Lock()

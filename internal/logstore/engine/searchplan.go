@@ -88,8 +88,8 @@ func (t chunkTask) cannotBeat(worst int64, asc bool) bool {
 // fifty rows from the newest hour.
 //
 // It returns the number of matching rows counted in the chunks it scanned,
-// and whether it stopped with chunks left unscanned (the count is then a lower
-// bound).
+// and whether that count is a lower bound: chunks were left unscanned, or a
+// body-dependent filter stopped a chunk at a full page.
 func (s *Store) searchSealed(tasks []chunkTask, params SearchParams, need int, top *entryTopHeap) (total int, estimate bool) {
 	window := 1
 	for i := 0; i < len(tasks); {
@@ -103,17 +103,19 @@ func (s *Store) searchSealed(tasks []chunkTask, params SearchParams, need int, t
 		results := s.runChunkWave(wave, params)
 		for _, r := range results {
 			total += r.matched
+			estimate = estimate || r.inexact
 			for j := range r.entries {
 				top.offer(r.entries[j], need)
 			}
 		}
 	}
-	return total, false
+	return total, estimate
 }
 
 type chunkResult struct {
 	entries []chunk.Entry
 	matched int
+	inexact bool
 }
 
 // runChunkWave scans a wave of chunks with bounded concurrency. Each scan is
@@ -137,12 +139,12 @@ func (s *Store) runChunkWave(wave []chunkTask, params SearchParams) []chunkResul
 			if !s.chunkMayMatchFilters(t.seg, t.chunk, params) {
 				return
 			}
-			entries, matched, err := s.searchChunk(t.seg, t.chunk, params)
+			entries, matched, exact, err := s.searchChunk(t.seg, t.chunk, params)
 			if err != nil {
 				slog.Warn("search: chunk error", "segment", t.seg.DirName, "chunk", t.chunk.Index, "error", err)
 				return
 			}
-			results[i] = chunkResult{entries: entries, matched: matched}
+			results[i] = chunkResult{entries: entries, matched: matched, inexact: !exact}
 		}(i, t)
 	}
 	wg.Wait()
