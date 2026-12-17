@@ -276,6 +276,34 @@ var actionParams = map[string]map[string][]ParamSpec{
 	},
 }
 
+// watchConditionGrammar documents the condition tree watches create accepts.
+const watchConditionGrammar = `conditions is a JSON tree of conditions:
+- threshold: {"type":"threshold","metric":"error_rate","op":"gt","value":0.05,"service":"api"}
+- relative: {"type":"relative","metric":"error_rate","op":"gt","baseline_multiple":2.0} (vs the baseline)
+- delta: {"type":"delta","metric":"error_rate","op":"gt","change_pct":50,"compare_window":"1h"} (rate of change)
+- count: {"type":"count","field":"error_fingerprint","distinct":true,"op":"gt","value":10,"window":"1h"} (distinct values)
+Combine with {"all":[...]} (AND), {"any":[...]} (OR) and {"not":condition}.
+Metrics: error_rate, response_time, p95_response, log_count, error_count, heartbeat, sql_count, cache_hit_rate.
+Operators: gt, gte, lt, lte, eq, neq.
+Simple form: metric="error_rate" operator="gt" threshold=0.05 service="api".`
+
+// actionNotes is per-action guidance describe returns next to the parameter
+// list, for grammar too long for a parameter description.
+var actionNotes = map[string]map[string]string{
+	"watches": {"create": watchConditionGrammar},
+}
+
+// notesFor returns the notes for the given actions of tool, keyed by action.
+func notesFor(tool string, actions []string) map[string]string {
+	notes := map[string]string{}
+	for _, a := range actions {
+		if n := actionNotes[tool][a]; n != "" {
+			notes[a] = n
+		}
+	}
+	return notes
+}
+
 // paramsFor returns the documented parameters of tool/action, and whether the
 // table documents that action at all.
 func paramsFor(tool, action string) ([]ParamSpec, bool) {

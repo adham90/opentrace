@@ -471,5 +471,8 @@ func describeResponse(e GatewayEntry, actions []string, full bool) map[string]an
 	if len(e.Params) > 0 {
 		resp["params"] = e.Params
 	}
+	if notes := notesFor(e.Name, actions); len(notes) > 0 {
+		resp["notes"] = notes
+	}
 	return resp
 }

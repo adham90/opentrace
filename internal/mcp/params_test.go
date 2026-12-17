@@ -203,6 +203,25 @@ func TestDescribe_PerActionParams(t *testing.T) {
 	}
 }
 
+// TestDescribe_WatchConditionGrammar — the condition grammar moved out of the
+// server instructions and must be reachable from describe.
+func TestDescribe_WatchConditionGrammar(t *testing.T) {
+	gw := buildGateway(fullGatewayDeps(), true, nil)
+	for _, target := range []string{"watches", "watches.create"} {
+		out := describeJSON(t, gw, map[string]any{"action": target})
+		notes, _ := out["notes"].(map[string]any)
+		if text, _ := notes["create"].(string); !strings.Contains(text, "baseline_multiple") {
+			t.Errorf("describe %s lacks the condition grammar: %v", target, out["notes"])
+		}
+	}
+	if out := describeJSON(t, gw, map[string]any{"action": "watches.status"}); out["notes"] != nil {
+		t.Error("notes for create should not ride along on other actions")
+	}
+	if strings.Contains(mcpInstructions, "baseline_multiple") {
+		t.Error("the condition grammar belongs in describe, not the instructions")
+	}
+}
+
 // TestDescribe_MemberHidesAdminActions — the member server must not document
 // actions it refuses.
 func TestDescribe_MemberHidesAdminActions(t *testing.T) {
