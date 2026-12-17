@@ -23,6 +23,9 @@ type Reader struct {
 	Version    int
 	lenFormat  enc.LenFormat
 	directory  map[string]DirectoryEntry
+	// blockRows is the rows per column block. A v1/v2 chunk stores each column
+	// as one frame, which reads as a single block spanning every row.
+	blockRows int
 }
 
 // OpenReader opens a chunk file for reading.
@@ -83,14 +86,29 @@ func OpenReader(path string) (*Reader, error) {
 		return nil, fmt.Errorf("read directory: %w", err)
 	}
 
-	directory, err := unmarshalDirectory(dirBuf, colCount)
+	directory, err := unmarshalDirectory(dirBuf, colCount, version)
 	if err != nil {
 		f.Close()
 		return nil, fmt.Errorf("parse directory: %w", err)
 	}
 
+	blockRows := max(entryCount, 1)
+	if version >= Version {
+		blockRows = int(binary.LittleEndian.Uint32(header[headerBlockRowsOffset:]))
+		if blockRows < 1 || blockRows > maxChunkEntries {
+			f.Close()
+			return nil, fmt.Errorf("corrupt chunk: block rows %d out of range", blockRows)
+		}
+	}
+	wantBlocks := (entryCount + blockRows - 1) / blockRows
 	dirMap := make(map[string]DirectoryEntry, len(directory))
 	for _, e := range directory {
+		if version < Version {
+			e.BlockEnds = []uint32{e.CompressedSize}
+		} else if err := checkBlockEnds(e, wantBlocks); err != nil {
+			f.Close()
+			return nil, err
+		}
 		dirMap[e.Name] = e
 	}
 
@@ -101,7 +119,39 @@ func OpenReader(path string) (*Reader, error) {
 		Version:    version,
 		lenFormat:  readerLenFormat(version),
 		directory:  dirMap,
+		blockRows:  blockRows,
 	}, nil
+}
+
+// checkBlockEnds rejects a v3 directory entry whose block table does not
+// describe wantBlocks ascending blocks inside the column.
+func checkBlockEnds(e DirectoryEntry, wantBlocks int) error {
+	if len(e.BlockEnds) != wantBlocks {
+		return fmt.Errorf("corrupt chunk: column %q has %d blocks, want %d", e.Name, len(e.BlockEnds), wantBlocks)
+	}
+	prev := uint32(0)
+	for _, end := range e.BlockEnds {
+		if end < prev || end > e.CompressedSize {
+			return fmt.Errorf("corrupt chunk: column %q block end %d out of range", e.Name, end)
+		}
+		prev = end
+	}
+	if wantBlocks > 0 && prev != e.CompressedSize {
+		return fmt.Errorf("corrupt chunk: column %q blocks cover %d of %d bytes", e.Name, prev, e.CompressedSize)
+	}
+	return nil
+}
+
+// BlockRows reports how many rows each column block holds.
+func (r *Reader) BlockRows() int { return r.blockRows }
+
+// Blocks reports how many blocks each column is split into.
+func (r *Reader) Blocks() int { return (r.EntryCount + r.blockRows - 1) / r.blockRows }
+
+// blockSpan returns the rows [lo, hi) of block b.
+func (r *Reader) blockSpan(b int) (lo, hi int) {
+	lo = b * r.blockRows
+	return lo, min(lo+r.blockRows, r.EntryCount)
 }
 
 // readerLenFormat maps a chunk format version to its string length framing.
@@ -160,41 +210,53 @@ func missingColumn(err error) bool {
 	return errors.Is(err, ErrColumnMissing)
 }
 
-// ReadDeltaInt64 reads a delta+varint encoded int64 column.
-func (r *Reader) ReadDeltaInt64(name string) ([]int64, error) {
+// readWhole decodes every block of a column and concatenates them. A column
+// the chunk predates reads as zero values (schema evolution).
+func readWhole[T any](r *Reader, name string, decode func(data []byte, count int) ([]T, error)) ([]T, error) {
 	data, _, err := r.readColumnRaw(name)
 	if err != nil {
 		if missingColumn(err) {
-			return make([]int64, r.EntryCount), nil // schema evolution: all zeros
+			return make([]T, r.EntryCount), nil
 		}
 		return nil, err
 	}
-	return enc.DeltaDecode(data, r.EntryCount)
+	ends := r.directory[name].BlockEnds
+	if len(ends) <= 1 {
+		return decode(data, r.EntryCount)
+	}
+	out := make([]T, r.EntryCount)
+	start := uint32(0)
+	for b, end := range ends {
+		lo, hi := r.blockSpan(b)
+		vals, err := decode(data[start:end], hi-lo)
+		if err != nil {
+			return nil, fmt.Errorf("column %s block %d: %w", name, b, err)
+		}
+		copy(out[lo:hi], vals)
+		start = end
+	}
+	return out, nil
+}
+
+// ReadDeltaInt64 reads a delta+varint encoded int64 column.
+func (r *Reader) ReadDeltaInt64(name string) ([]int64, error) {
+	return readWhole(r, name, enc.DeltaDecode)
 }
 
 // ReadZstdInt64 reads a zstd block encoded int64 column.
 func (r *Reader) ReadZstdInt64(name string) ([]int64, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]int64, r.EntryCount), nil
-		}
-		return nil, err
-	}
-	return enc.ZstdBlockDecodeInt64(data, r.EntryCount)
+	return readWhole(r, name, enc.ZstdBlockDecodeInt64)
 }
 
 // ReadDictBitpack reads a dictionary+bitpack encoded string column.
 // Format: [4 bytes dict_len] [dict: 2-byte count + entries] [bitpack data]
 func (r *Reader) ReadDictBitpack(name string) ([]string, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]string, r.EntryCount), nil
-		}
-		return nil, err
-	}
+	return readWhole(r, name, func(data []byte, _ int) ([]string, error) {
+		return decodeDictBitpack(data, r.lenFormat)
+	})
+}
 
+func decodeDictBitpack(data []byte, f enc.LenFormat) ([]string, error) {
 	if len(data) < 4 {
 		return nil, fmt.Errorf("dict+bitpack data too short")
 	}
@@ -208,7 +270,7 @@ func (r *Reader) ReadDictBitpack(name string) ([]string, error) {
 	bitpackData := data[4+dictLen:]
 
 	// Parse dictionary: [2 bytes count] [length-prefixed entries]
-	dict, err := deserializeDictOnly(dictData, r.lenFormat)
+	dict, err := deserializeDictOnly(dictData, f)
 	if err != nil {
 		return nil, fmt.Errorf("dict parse: %w", err)
 	}
@@ -251,78 +313,42 @@ func deserializeDictOnly(data []byte, f enc.LenFormat) ([]string, error) {
 
 // ReadDictZstd reads a dictionary+zstd encoded string column.
 func (r *Reader) ReadDictZstd(name string) ([]string, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]string, r.EntryCount), nil
+	return readWhole(r, name, func(data []byte, count int) ([]string, error) {
+		d, err := enc.DictUnmarshal(data, count, r.lenFormat)
+		if err != nil {
+			return nil, fmt.Errorf("dict unmarshal %s: %w", name, err)
 		}
-		return nil, err
-	}
-	d, err := enc.DictUnmarshal(data, r.EntryCount, r.lenFormat)
-	if err != nil {
-		return nil, fmt.Errorf("dict unmarshal %s: %w", name, err)
-	}
-	return enc.DictLookup(d), nil
+		return enc.DictLookup(d), nil
+	})
 }
 
 // ReadZstdBlockStrings reads a zstd block encoded string column.
 func (r *Reader) ReadZstdBlockStrings(name string) ([]string, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]string, r.EntryCount), nil
-		}
-		return nil, err
-	}
-	return enc.ZstdBlockDecodeStrings(data, r.EntryCount, r.lenFormat)
+	return readWhole(r, name, func(data []byte, count int) ([]string, error) {
+		return enc.ZstdBlockDecodeStrings(data, count, r.lenFormat)
+	})
 }
 
 // ReadSparseStrings reads a sparse+zstd encoded string column.
 func (r *Reader) ReadSparseStrings(name string) ([]string, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]string, r.EntryCount), nil
-		}
-		return nil, err
-	}
-	return enc.UnsparseStrings(data, r.EntryCount, r.lenFormat)
+	return readWhole(r, name, func(data []byte, count int) ([]string, error) {
+		return enc.UnsparseStrings(data, count, r.lenFormat)
+	})
 }
 
 // ReadSparseInt64 reads a sparse+varint+zstd encoded int64 column.
 func (r *Reader) ReadSparseInt64(name string) ([]*int64, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]*int64, r.EntryCount), nil
-		}
-		return nil, err
-	}
-	return enc.UnsparseInt64(data, r.EntryCount)
+	return readWhole(r, name, enc.UnsparseInt64)
 }
 
 // ReadSparseBool reads a sparse bool column.
 func (r *Reader) ReadSparseBool(name string) ([]*bool, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]*bool, r.EntryCount), nil
-		}
-		return nil, err
-	}
-	return enc.UnsparseBool(data, r.EntryCount)
+	return readWhole(r, name, enc.UnsparseBool)
 }
 
 // ReadSparseBytes reads a sparse bytes column (body).
 func (r *Reader) ReadSparseBytes(name string) ([][]byte, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([][]byte, r.EntryCount), nil
-		}
-		return nil, err
-	}
-	return enc.UnsparseBytes(data, r.EntryCount)
+	return readWhole(r, name, enc.UnsparseBytes)
 }
 
 // ReadColumn reads any column by name, dispatching to the correct decoder.
@@ -358,7 +384,7 @@ func (r *Reader) ReadColumn(name string) (any, error) {
 }
 
 // unmarshalDirectory parses the column directory from the footer.
-func unmarshalDirectory(data []byte, expectedCount int) ([]DirectoryEntry, error) {
+func unmarshalDirectory(data []byte, expectedCount, version int) ([]DirectoryEntry, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("directory too short")
 	}
@@ -396,12 +422,30 @@ func unmarshalDirectory(data []byte, expectedCount int) ([]DirectoryEntry, error
 		nullCount := binary.LittleEndian.Uint32(data[offset:])
 		offset += 4
 
+		var blockEnds []uint32
+		if version >= Version {
+			if offset+4 > len(data) {
+				return nil, fmt.Errorf("directory entry %q: block table truncated", name)
+			}
+			n := int(binary.LittleEndian.Uint32(data[offset:]))
+			offset += 4
+			if n < 0 || n > maxChunkEntries || offset+4*n > len(data) {
+				return nil, fmt.Errorf("directory entry %q: block table truncated", name)
+			}
+			blockEnds = make([]uint32, n)
+			for b := range blockEnds {
+				blockEnds[b] = binary.LittleEndian.Uint32(data[offset:])
+				offset += 4
+			}
+		}
+
 		entries = append(entries, DirectoryEntry{
 			Name:           name,
 			Type:           colType,
 			Offset:         colOffset,
 			CompressedSize: compressedSize,
 			NullCount:      nullCount,
+			BlockEnds:      blockEnds,
 		})
 	}
 
