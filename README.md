@@ -373,7 +373,7 @@ For clients that only speak stdio, `opentrace mcp` runs in one of two modes:
   }
   ```
 
-- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` then picks the user and role. Use this only on the machine that holds the data.
+- **Local** — without `OPENTRACE_URL`, it reads the data directory (`OPENTRACE_DATA_DIR`) of `opentrace serve` in-process; `OPENTRACE_MCP_TOKEN` then picks the user and role. It opens the directory strictly read-only — it creates, migrates and writes nothing, and sees the server's logs including the current hour — so actions that change state (resolving errors, watches, saving notes) are refused; use the proxy for those. The server must have run once in that directory. Use this only on the machine that holds the data.
 
 ---
 
