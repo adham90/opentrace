@@ -18,38 +18,70 @@ var ErrColumnMissing = errors.New("column not found in chunk")
 // Reader reads columns from a sealed chunk file.
 type Reader struct {
 	f          *os.File
-	size       int64
 	EntryCount int
 	Version    int
+	*Layout
+	// groupData holds the block groups this reader has read so far.
+	groupData map[int]*[]byte
+}
+
+// Layout is a chunk file's parsed header and column directory. A sealed chunk
+// never changes, so a Layout can be kept and handed to OpenReaderLayout to
+// open the file again without re-reading and re-parsing them. It is
+// read-only once built and safe to share between readers.
+type Layout struct {
+	size       int64
+	entryCount int
+	version    int
 	lenFormat  enc.LenFormat
 	directory  map[string]DirectoryEntry
 	// blockRows is the rows per column block. A v1/v2 chunk stores each column
 	// as one frame, which reads as a single block spanning every row.
 	blockRows int
+	// groups is the file extent of each v3 block group, excluding the body
+	// column.
+	groups []BlockExtent
+	bytes  int64
 }
+
+// Bytes estimates the Layout's memory footprint, for cache budgets.
+func (l *Layout) Bytes() int64 { return l.bytes }
 
 // OpenReader opens a chunk file for reading.
 func OpenReader(path string) (*Reader, error) {
+	return OpenReaderLayout(path, nil)
+}
+
+// OpenReaderLayout opens a chunk file whose Layout was read before; a nil
+// layout is read from the file.
+func OpenReaderLayout(path string, layout *Layout) (*Reader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open chunk: %w", err)
 	}
+	if layout == nil {
+		if layout, err = readLayout(f); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
+	return &Reader{f: f, EntryCount: layout.entryCount, Version: layout.version, Layout: layout}, nil
+}
 
+// readLayout reads and validates a chunk's header and directory.
+func readLayout(f *os.File) (*Layout, error) {
 	// Read header
 	header := make([]byte, HeaderSize)
 	if _, err := f.ReadAt(header, 0); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("read header: %w", err)
 	}
 
 	if string(header[0:4]) != Magic {
-		f.Close()
 		return nil, fmt.Errorf("invalid magic: %q", header[0:4])
 	}
 
 	version := int(binary.LittleEndian.Uint16(header[4:]))
 	if version < MinReadableVersion || version > Version {
-		f.Close()
 		return nil, fmt.Errorf("unsupported version: %d", version)
 	}
 
@@ -60,7 +92,6 @@ func OpenReader(path string) (*Reader, error) {
 	// Read directory
 	fi, err := f.Stat()
 	if err != nil {
-		f.Close()
 		return nil, fmt.Errorf("stat chunk: %w", err)
 	}
 	// Validate header fields before using them for allocation/reads. A corrupt
@@ -68,27 +99,22 @@ func OpenReader(path string) (*Reader, error) {
 	// negative or multi-GB length and panic the reader — which, running inside
 	// an unrecovered search goroutine, would crash the whole server.
 	if int64(dirOffset) < HeaderSize || int64(dirOffset) > fi.Size() {
-		f.Close()
 		return nil, fmt.Errorf("corrupt chunk: directory offset %d out of range (file size %d)", dirOffset, fi.Size())
 	}
 	if entryCount < 0 || entryCount > maxChunkEntries {
-		f.Close()
 		return nil, fmt.Errorf("corrupt chunk: entry count %d out of range", entryCount)
 	}
 	if colCount < 0 || colCount > maxChunkColumns {
-		f.Close()
 		return nil, fmt.Errorf("corrupt chunk: column count %d out of range", colCount)
 	}
 	dirSize := fi.Size() - int64(dirOffset)
 	dirBuf := make([]byte, dirSize)
 	if _, err := f.ReadAt(dirBuf, int64(dirOffset)); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("read directory: %w", err)
 	}
 
 	directory, err := unmarshalDirectory(dirBuf, colCount, version)
 	if err != nil {
-		f.Close()
 		return nil, fmt.Errorf("parse directory: %w", err)
 	}
 
@@ -96,48 +122,71 @@ func OpenReader(path string) (*Reader, error) {
 	if version >= Version {
 		blockRows = int(binary.LittleEndian.Uint32(header[headerBlockRowsOffset:]))
 		if blockRows < 1 || blockRows > maxChunkEntries {
-			f.Close()
 			return nil, fmt.Errorf("corrupt chunk: block rows %d out of range", blockRows)
 		}
 	}
 	wantBlocks := (entryCount + blockRows - 1) / blockRows
 	dirMap := make(map[string]DirectoryEntry, len(directory))
+	var groups []BlockExtent
+	if version >= Version {
+		groups = make([]BlockExtent, wantBlocks)
+	}
 	for _, e := range directory {
 		if version < Version {
-			e.BlockEnds = []uint32{e.CompressedSize}
-		} else if err := checkBlockEnds(e, wantBlocks); err != nil {
-			f.Close()
+			e.Blocks = []BlockExtent{{Offset: e.Offset, Size: e.CompressedSize}}
+		} else if err := checkBlocks(e, wantBlocks, dirOffset); err != nil {
 			return nil, err
+		} else if inGroup(e.Type) {
+			addToGroups(groups, e.Blocks)
 		}
 		dirMap[e.Name] = e
 	}
 
-	return &Reader{
-		f:          f,
+	return &Layout{
 		size:       fi.Size(),
-		EntryCount: entryCount,
-		Version:    version,
+		entryCount: entryCount,
+		version:    version,
 		lenFormat:  readerLenFormat(version),
 		directory:  dirMap,
 		blockRows:  blockRows,
+		groups:     groups,
+		bytes:      dirSize*2 + int64(len(groups))*16 + 1024,
 	}, nil
 }
 
-// checkBlockEnds rejects a v3 directory entry whose block table does not
-// describe wantBlocks ascending blocks inside the column.
-func checkBlockEnds(e DirectoryEntry, wantBlocks int) error {
-	if len(e.BlockEnds) != wantBlocks {
-		return fmt.Errorf("corrupt chunk: column %q has %d blocks, want %d", e.Name, len(e.BlockEnds), wantBlocks)
-	}
-	prev := uint32(0)
-	for _, end := range e.BlockEnds {
-		if end < prev || end > e.CompressedSize {
-			return fmt.Errorf("corrupt chunk: column %q block end %d out of range", e.Name, end)
+// inGroup reports whether a column is read as part of its block group. The
+// body column is not: bodies can be large and most reads do not want them.
+func inGroup(t ColumnType) bool { return t != ColSparseBytes }
+
+// addToGroups widens each group extent to cover a column's block.
+func addToGroups(groups []BlockExtent, blocks []BlockExtent) {
+	for b, ext := range blocks {
+		g := &groups[b]
+		if g.Size == 0 && g.Offset == 0 {
+			*g = ext
+			continue
 		}
-		prev = end
+		start := min(g.Offset, ext.Offset)
+		end := max(g.Offset+uint64(g.Size), ext.Offset+uint64(ext.Size))
+		*g = BlockExtent{Offset: start, Size: uint32(end - start)}
 	}
-	if wantBlocks > 0 && prev != e.CompressedSize {
-		return fmt.Errorf("corrupt chunk: column %q blocks cover %d of %d bytes", e.Name, prev, e.CompressedSize)
+}
+
+// checkBlocks rejects a v3 directory entry whose block table does not
+// describe wantBlocks extents inside the column data.
+func checkBlocks(e DirectoryEntry, wantBlocks int, dirOffset uint64) error {
+	if len(e.Blocks) != wantBlocks {
+		return fmt.Errorf("corrupt chunk: column %q has %d blocks, want %d", e.Name, len(e.Blocks), wantBlocks)
+	}
+	var total uint64
+	for _, b := range e.Blocks {
+		if b.Offset < HeaderSize || b.Offset+uint64(b.Size) > dirOffset {
+			return fmt.Errorf("corrupt chunk: column %q block at %d+%d out of range", e.Name, b.Offset, b.Size)
+		}
+		total += uint64(b.Size)
+	}
+	if total != uint64(e.CompressedSize) {
+		return fmt.Errorf("corrupt chunk: column %q blocks cover %d of %d bytes", e.Name, total, e.CompressedSize)
 	}
 	return nil
 }
@@ -164,8 +213,12 @@ func readerLenFormat(version int) enc.LenFormat {
 	return enc.LenExtended
 }
 
-// Close closes the chunk file.
+// Close closes the chunk file and releases the block groups it read.
 func (r *Reader) Close() error {
+	for _, buf := range r.groupData {
+		enc.PutScratch(buf)
+	}
+	r.groupData = nil
 	return r.f.Close()
 }
 
@@ -213,27 +266,31 @@ func missingColumn(err error) bool {
 // readWhole decodes every block of a column and concatenates them. A column
 // the chunk predates reads as zero values (schema evolution).
 func readWhole[T any](r *Reader, name string, decode func(data []byte, count int) ([]T, error)) ([]T, error) {
-	data, _, err := r.readColumnRaw(name)
-	if err != nil {
-		if missingColumn(err) {
-			return make([]T, r.EntryCount), nil
-		}
-		return nil, err
+	entry, ok := r.directory[name]
+	if !ok {
+		return make([]T, r.EntryCount), nil
 	}
-	ends := r.directory[name].BlockEnds
-	if len(ends) <= 1 {
+	if len(entry.Blocks) <= 1 {
+		data, _, err := r.readColumnRaw(name)
+		if err != nil {
+			return nil, err
+		}
 		return decode(data, r.EntryCount)
 	}
 	out := make([]T, r.EntryCount)
-	start := uint32(0)
-	for b, end := range ends {
+	buf := enc.GetScratch()
+	defer enc.PutScratch(buf)
+	for b := range entry.Blocks {
+		data, err := r.readBlock(entry, b, buf)
+		if err != nil {
+			return nil, err
+		}
 		lo, hi := r.blockSpan(b)
-		vals, err := decode(data[start:end], hi-lo)
+		vals, err := decode(data, hi-lo)
 		if err != nil {
 			return nil, fmt.Errorf("column %s block %d: %w", name, b, err)
 		}
 		copy(out[lo:hi], vals)
-		start = end
 	}
 	return out, nil
 }
@@ -422,20 +479,23 @@ func unmarshalDirectory(data []byte, expectedCount, version int) ([]DirectoryEnt
 		nullCount := binary.LittleEndian.Uint32(data[offset:])
 		offset += 4
 
-		var blockEnds []uint32
+		var blocks []BlockExtent
 		if version >= Version {
 			if offset+4 > len(data) {
 				return nil, fmt.Errorf("directory entry %q: block table truncated", name)
 			}
 			n := int(binary.LittleEndian.Uint32(data[offset:]))
 			offset += 4
-			if n < 0 || n > maxChunkEntries || offset+4*n > len(data) {
+			if n < 0 || n > maxChunkEntries || offset+12*n > len(data) {
 				return nil, fmt.Errorf("directory entry %q: block table truncated", name)
 			}
-			blockEnds = make([]uint32, n)
-			for b := range blockEnds {
-				blockEnds[b] = binary.LittleEndian.Uint32(data[offset:])
-				offset += 4
+			blocks = make([]BlockExtent, n)
+			for b := range blocks {
+				blocks[b] = BlockExtent{
+					Offset: binary.LittleEndian.Uint64(data[offset:]),
+					Size:   binary.LittleEndian.Uint32(data[offset+8:]),
+				}
+				offset += 12
 			}
 		}
 
@@ -445,7 +505,7 @@ func unmarshalDirectory(data []byte, expectedCount, version int) ([]DirectoryEnt
 			Offset:         colOffset,
 			CompressedSize: compressedSize,
 			NullCount:      nullCount,
-			BlockEnds:      blockEnds,
+			Blocks:         blocks,
 		})
 	}
 

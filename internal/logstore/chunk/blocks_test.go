@@ -106,6 +106,8 @@ func TestBlockChunkMatchesLegacyChunk(t *testing.T) {
 
 // TestBlockReadDecodesOnlyTheBlocksAsked shows a row read touches only its own
 // block: corrupting every other block of a column leaves it readable.
+// The layout is block-major, so the corrupted blocks sit between intact
+// blocks of other columns.
 func TestBlockReadDecodesOnlyTheBlocksAsked(t *testing.T) {
 	const n, blockRows = 1000, 100
 	entries := blockTestEntries(n)
@@ -121,18 +123,16 @@ func TestBlockReadDecodesOnlyTheBlocksAsked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := uint32(0)
-	for b, end := range entry.BlockEnds {
+	for b, ext := range entry.Blocks {
 		if b != 4 {
-			garbage := make([]byte, end-start)
+			garbage := make([]byte, ext.Size)
 			for i := range garbage {
 				garbage[i] = 0xAB
 			}
-			if _, err := f.WriteAt(garbage, int64(entry.Offset)+int64(start)); err != nil {
+			if _, err := f.WriteAt(garbage, int64(ext.Offset)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		start = end
 	}
 	f.Close()
 
@@ -182,7 +182,39 @@ func TestOpenReaderRejectsCorruptBlockTable(t *testing.T) {
 	corrupt("zero-block-rows", func(b []byte) { binary.LittleEndian.PutUint32(b[headerBlockRowsOffset:], 0) })
 	corrupt("wrong-block-rows", func(b []byte) { binary.LittleEndian.PutUint32(b[headerBlockRowsOffset:], 100) })
 	dirOffset := binary.LittleEndian.Uint64(data[16:])
-	// First directory entry: [u16 count][u8 len]["id"][u8 type][u64][u32][u32][u32 blocks][ends...]
-	firstEnd := int(dirOffset) + 2 + 1 + len("id") + 1 + 8 + 4 + 4 + 4
-	corrupt("block-end-past-column", func(b []byte) { binary.LittleEndian.PutUint32(b[firstEnd:], 1<<30) })
+	// First directory entry: [u16 count][u8 len]["id"][u8 type][u64][u32][u32][u32 blocks][u64 offset, u32 size]...
+	firstBlock := int(dirOffset) + 2 + 1 + len("id") + 1 + 8 + 4 + 4 + 4
+	corrupt("block-past-data", func(b []byte) { binary.LittleEndian.PutUint64(b[firstBlock:], dirOffset) })
+	corrupt("block-size-mismatch", func(b []byte) { binary.LittleEndian.PutUint32(b[firstBlock+8:], 1) })
+}
+
+// TestReopenWithLayoutReadsTheSame: a Layout kept from one open serves later
+// opens of the same file without re-reading its directory.
+func TestReopenWithLayoutReadsTheSame(t *testing.T) {
+	entries := blockTestEntries(700)
+	path := writeBlockChunk(t, entries, 64)
+	first, err := OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := first.Layout
+	first.Close()
+
+	r, err := OpenReaderLayout(path, layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.EntryCount != len(entries) || r.Version != Version || r.BlockRows() != 64 {
+		t.Fatalf("reopened: %d entries, version %d, block rows %d", r.EntryCount, r.Version, r.BlockRows())
+	}
+	msgs, err := r.ReadZstdBlockStringsAt("message", []int{3, 64, 699})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, row := range []int{3, 64, 699} {
+		if msgs[k] != entries[row].Message {
+			t.Fatalf("row %d: %q", row, msgs[k])
+		}
+	}
 }

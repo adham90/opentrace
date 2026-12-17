@@ -16,26 +16,55 @@ import (
 // buffers: every value handed back is a copy, so nothing a caller holds
 // aliases them.
 
-// readBlockInto reads the compressed bytes of one column block into a
-// reusable buffer.
-func (r *Reader) readBlockInto(entry DirectoryEntry, b int, buf *[]byte) ([]byte, error) {
-	start := uint32(0)
-	if b > 0 {
-		start = entry.BlockEnds[b-1]
+// readBlock returns the compressed bytes of one column block: a slice of its
+// block group, read whole on first use and kept for the rest of the scan, or
+// for a column outside the groups a read into buf.
+func (r *Reader) readBlock(entry DirectoryEntry, b int, buf *[]byte) ([]byte, error) {
+	ext := entry.Blocks[b]
+	if r.groups != nil && inGroup(entry.Type) {
+		group, err := r.blockGroup(b)
+		if err != nil {
+			return nil, err
+		}
+		start := ext.Offset - r.groups[b].Offset
+		return group[start : start+uint64(ext.Size)], nil
 	}
-	end := entry.BlockEnds[b]
-	if int64(entry.Offset)+int64(end) > r.size {
+	if int64(ext.Offset)+int64(ext.Size) > r.size {
 		return nil, fmt.Errorf("corrupt chunk: column %q block %d ends past file size %d", entry.Name, b, r.size)
 	}
-	n := int(end - start)
-	if cap(*buf) < n {
-		*buf = make([]byte, n)
+	if cap(*buf) < int(ext.Size) {
+		*buf = make([]byte, ext.Size)
 	}
-	data := (*buf)[:n]
-	if _, err := r.f.ReadAt(data, int64(entry.Offset)+int64(start)); err != nil {
+	data := (*buf)[:ext.Size]
+	if _, err := r.f.ReadAt(data, int64(ext.Offset)); err != nil {
 		return nil, fmt.Errorf("read column %s block %d: %w", entry.Name, b, err)
 	}
 	return data, nil
+}
+
+// blockGroup returns block group b's bytes, reading them on first use.
+func (r *Reader) blockGroup(b int) ([]byte, error) {
+	if buf, ok := r.groupData[b]; ok {
+		return *buf, nil
+	}
+	ext := r.groups[b]
+	if int64(ext.Offset)+int64(ext.Size) > r.size {
+		return nil, fmt.Errorf("corrupt chunk: block group %d ends past file size %d", b, r.size)
+	}
+	buf := enc.GetScratch()
+	if cap(*buf) < int(ext.Size) {
+		*buf = make([]byte, ext.Size)
+	}
+	*buf = (*buf)[:ext.Size]
+	if _, err := r.f.ReadAt(*buf, int64(ext.Offset)); err != nil {
+		enc.PutScratch(buf)
+		return nil, fmt.Errorf("read block group %d: %w", b, err)
+	}
+	if r.groupData == nil {
+		r.groupData = make(map[int]*[]byte)
+	}
+	r.groupData[b] = buf
+	return *buf, nil
 }
 
 // forRowBlocks hands visit each block of a column that holds requested rows:
@@ -71,7 +100,7 @@ func forRowBlocks(r *Reader, name string, rows []int, visit func(data []byte, co
 		for ; k < len(rows) && rows[k] < hi; k++ {
 			local = append(local, rows[k]-lo)
 		}
-		data, err := r.readBlockInto(entry, b, raw)
+		data, err := r.readBlock(entry, b, raw)
 		if err != nil {
 			return true, err
 		}

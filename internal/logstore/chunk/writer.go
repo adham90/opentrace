@@ -19,15 +19,18 @@ const (
 	// files are still readable — see readerLenFormat.
 	//
 	// v3 splits every column into blocks of BlockRows rows, each encoded on its
-	// own with the v2 column encoding, and records each block's end offset in
-	// the directory. A block is independently decodable, so reading a few rows
+	// own with the v2 column encoding, and records each block's extent in the
+	// directory. A block is independently decodable, so reading a few rows
 	// decompresses only the blocks that hold them instead of the whole column.
+	// The file is laid out block-major: block b of every column is stored
+	// together (a block group), so the rows of one block — a projected search
+	// hit — are one read rather than one per column.
 	Version = 3
 	// LegacyVersion is the single-frame-per-column format NewWriter writes.
 	LegacyVersion = 2
 	// DefaultBlockRows is the block size NewBlockWriter callers use unless
 	// they have a reason not to.
-	DefaultBlockRows = 4096
+	DefaultBlockRows = 1024
 	// MinReadableVersion is the oldest chunk version this build can read.
 	MinReadableVersion = 1
 	HeaderSize         = 64
@@ -55,9 +58,15 @@ type DirectoryEntry struct {
 	CompressedSize uint32
 	RawSize        uint32
 	NullCount      uint32
-	// BlockEnds holds, for a v3 chunk, the end offset of each block relative
-	// to Offset; block b spans [BlockEnds[b-1], BlockEnds[b]). Empty for v1/v2.
-	BlockEnds []uint32
+	// Blocks holds the file extent of each of the column's blocks. A v1/v2
+	// column is a single block at [Offset, Offset+CompressedSize).
+	Blocks []BlockExtent
+}
+
+// BlockExtent is where one column block is stored in the file.
+type BlockExtent struct {
+	Offset uint64
+	Size   uint32
 }
 
 // Writer writes a columnar chunk file.
@@ -110,8 +119,11 @@ func newWriter(path string, entries []Entry, blockRows int) (*Writer, error) {
 
 // WriteAllColumns encodes and writes every column of the schema.
 func (w *Writer) WriteAllColumns() error {
+	if w.blockRows > 0 {
+		return w.writeBlockGroups()
+	}
 	for _, col := range Schema {
-		data, nullCount, blockEnds, err := w.encodeColumnBlocks(col)
+		data, nullCount, err := encodeColumn(col, w.entries)
 		if err != nil {
 			return fmt.Errorf("encode column %s: %w", col.Name, err)
 		}
@@ -127,34 +139,41 @@ func (w *Writer) WriteAllColumns() error {
 			Offset:         w.offset,
 			CompressedSize: uint32(n),
 			NullCount:      uint32(nullCount),
-			BlockEnds:      blockEnds,
 		})
 		w.offset += uint64(n)
 	}
 	return nil
 }
 
-// encodeColumnBlocks encodes a column whole (v2) or as a run of independently
-// encoded blocks (v3), returning the bytes, the null count and, for v3, each
-// block's end offset within the column.
-func (w *Writer) encodeColumnBlocks(col ColumnDef) ([]byte, int, []uint32, error) {
-	if w.blockRows == 0 {
-		data, nulls, err := encodeColumn(col, w.entries)
-		return data, nulls, nil, err
+// writeBlockGroups writes the v3 layout: for each block of rows, that block
+// of every column in schema order.
+func (w *Writer) writeBlockGroups() error {
+	w.directory = make([]DirectoryEntry, len(Schema))
+	for i, col := range Schema {
+		w.directory[i] = DirectoryEntry{Name: col.Name, Type: col.Type, Offset: w.offset}
 	}
-	var data []byte
-	nulls := 0
-	ends := make([]uint32, 0, (len(w.entries)+w.blockRows-1)/w.blockRows)
 	for lo := 0; lo < len(w.entries); lo += w.blockRows {
-		block, n, err := encodeColumn(col, w.entries[lo:min(lo+w.blockRows, len(w.entries))])
-		if err != nil {
-			return nil, 0, nil, err
+		rows := w.entries[lo:min(lo+w.blockRows, len(w.entries))]
+		for i, col := range Schema {
+			data, nulls, err := encodeColumn(col, rows)
+			if err != nil {
+				return fmt.Errorf("encode column %s: %w", col.Name, err)
+			}
+			n, err := w.f.Write(data)
+			if err != nil {
+				return fmt.Errorf("write column %s: %w", col.Name, err)
+			}
+			d := &w.directory[i]
+			if len(d.Blocks) == 0 {
+				d.Offset = w.offset
+			}
+			d.Blocks = append(d.Blocks, BlockExtent{Offset: w.offset, Size: uint32(n)})
+			d.CompressedSize += uint32(n)
+			d.NullCount += uint32(nulls)
+			w.offset += uint64(n)
 		}
-		data = append(data, block...)
-		nulls += n
-		ends = append(ends, uint32(len(data)))
 	}
-	return data, nulls, ends, nil
+	return nil
 }
 
 // Close writes the directory footer and header, then closes the file.
@@ -452,7 +471,7 @@ func serializeDictOnly(dict []string) []byte {
 
 // marshalDirectory serializes the column directory.
 // Format: [2 bytes entry_count] [entries: 1-byte name_len + name + 1-byte type + 8-byte offset + 4-byte compressed_size + 4-byte null_count]
-// v3 entries continue with [4-byte block_count][block_count × 4-byte block end].
+// v3 entries continue with [4-byte block_count][block_count × (8-byte offset + 4-byte size)].
 func marshalDirectory(entries []DirectoryEntry, version int) []byte {
 	buf := binary.LittleEndian.AppendUint16(nil, uint16(len(entries)))
 	for _, e := range entries {
@@ -463,9 +482,10 @@ func marshalDirectory(entries []DirectoryEntry, version int) []byte {
 		buf = binary.LittleEndian.AppendUint32(buf, e.CompressedSize)
 		buf = binary.LittleEndian.AppendUint32(buf, e.NullCount)
 		if version >= Version {
-			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(e.BlockEnds)))
-			for _, end := range e.BlockEnds {
-				buf = binary.LittleEndian.AppendUint32(buf, end)
+			buf = binary.LittleEndian.AppendUint32(buf, uint32(len(e.Blocks)))
+			for _, b := range e.Blocks {
+				buf = binary.LittleEndian.AppendUint64(buf, b.Offset)
+				buf = binary.LittleEndian.AppendUint32(buf, b.Size)
 			}
 		}
 	}
