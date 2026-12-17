@@ -3,9 +3,12 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -68,6 +71,102 @@ func OpenSQLiteWithOptions(path string, opts SQLiteOptions) (*bun.DB, error) {
 	return db, nil
 }
 
+// maxReadOnlyConns bounds a read-only handle's connections. Readers do not
+// serialize on SQLite's single writer, so a few may run at once.
+const maxReadOnlyConns = 4
+
+// OpenSQLiteReadOnly opens an existing database for queries only, for a
+// process that shares the data directory with the server that owns it (a
+// local ` + "`opentrace mcp`" + `). It creates no file, runs no migration and rejects
+// every write with SQLITE_READONLY.
+//
+// While the owner runs, its -wal and -shm files exist and a mode=ro
+// connection reads through them, seeing the owner's commits. With no -wal
+// file the database is fully checkpointed and nobody is writing it; mode=ro
+// would then create -wal and -shm files of its own, so it is opened
+// immutable instead, which takes no locks and touches nothing. An owner that
+// starts while such a handle is open is not seen by it.
+func OpenSQLiteReadOnly(path string, opts SQLiteOptions) (*bun.DB, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, fmt.Errorf("opening sqlite read-only: %w", err)
+	}
+	query := url.Values{}
+	query.Set("mode", "ro")
+	if _, err := os.Stat(path + "-wal"); errors.Is(err, fs.ErrNotExist) {
+		query.Set("immutable", "1")
+	}
+	query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMs))
+	query.Add("_pragma", "query_only(1)")
+	dsn := (&url.URL{Scheme: "file", OmitHost: true, Path: path, RawQuery: query.Encode()}).String()
+	sqldb, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("opening sqlite read-only: %w", err)
+	}
+	sqldb.SetMaxOpenConns(maxReadOnlyConns)
+
+	db := bun.NewDB(sqldb, sqlitedialect.New())
+	if err := applyReadOnlyPragmas(db.DB, opts); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("applying pragmas: %w", err)
+	}
+	return db, nil
+}
+
+// applyReadOnlyPragmas sets the memory budget on a read-only handle. The
+// journal and durability pragmas are the owner's to set.
+func applyReadOnlyPragmas(db *sql.DB, opts SQLiteOptions) error {
+	cacheSize := opts.CacheSizeKB
+	if cacheSize > 0 {
+		cacheSize = -cacheSize
+	}
+	pragmas := []string{
+		fmt.Sprintf("PRAGMA cache_size = %d", cacheSize),
+		fmt.Sprintf("PRAGMA mmap_size = %d", max(opts.MmapSize, 0)),
+		"PRAGMA temp_store = MEMORY",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			return fmt.Errorf("executing %q: %w", p, err)
+		}
+	}
+	return nil
+}
+
+// SQLiteSchemaVersion reports the migration version a database is at and the
+// latest one this build ships, without changing anything.
+func SQLiteSchemaVersion(db *bun.DB) (current, latest int, err error) {
+	if err := db.DB.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM schema_version`).Scan(&current); err != nil {
+		return 0, 0, fmt.Errorf("reading schema version: %w", err)
+	}
+	upFiles, err := migrationFiles()
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, name := range upFiles {
+		var version int
+		if _, err := fmt.Sscanf(name, "%06d_", &version); err == nil {
+			latest = max(latest, version)
+		}
+	}
+	return current, latest, nil
+}
+
+// migrationFiles lists the embedded .up.sql migrations in order.
+func migrationFiles() ([]string, error) {
+	entries, err := fs.ReadDir(migrations.FS, ".")
+	if err != nil {
+		return nil, fmt.Errorf("reading migrations: %w", err)
+	}
+	var upFiles []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".up.sql") {
+			upFiles = append(upFiles, e.Name())
+		}
+	}
+	sort.Strings(upFiles)
+	return upFiles, nil
+}
+
 // applySQLitePragmas sets performance-critical PRAGMAs on the database.
 // These are safe to use with WAL journal mode.
 func applySQLitePragmas(db *sql.DB) error {
@@ -120,20 +219,10 @@ func RunSQLiteMigrations(db *bun.DB) error {
 		return fmt.Errorf("reading schema version: %w", err)
 	}
 
-	// Read migration files
-	entries, err := fs.ReadDir(migrations.FS, ".")
+	upFiles, err := migrationFiles()
 	if err != nil {
-		return fmt.Errorf("reading migrations: %w", err)
+		return err
 	}
-
-	// Filter and sort .up.sql files
-	var upFiles []string
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".up.sql") {
-			upFiles = append(upFiles, e.Name())
-		}
-	}
-	sort.Strings(upFiles)
 
 	// Apply migrations
 	for _, name := range upFiles {
