@@ -71,33 +71,104 @@ func entryFilterValue(e *chunk.Entry, col string) string {
 	return v
 }
 
-// chunkStats computes the skip metadata for one chunk's rows and returns the
-// Bloom filters to write to its sidecar.
-func chunkStats(entries []chunk.Entry, cm *ChunkMeta) map[string]*bloomFilter {
-	if len(entries) == 0 {
+// chunkStatsBuilder computes a chunk's skip metadata a row at a time.
+type chunkStatsBuilder struct {
+	rows   int
+	lo, hi int64
+	// values tracks each value-set column's distinct values in first-seen
+	// order; a column that outgrows maxChunkValueSet is dropped from it.
+	values map[string]*valueSet
+	// hashes tracks the distinct non-empty values of each Bloom column; a
+	// column with a non-ASCII value is dropped from it.
+	hashes map[string]map[uint64]struct{}
+}
+
+type valueSet struct {
+	seen  map[string]struct{}
+	order []string
+}
+
+func newChunkStatsBuilder() *chunkStatsBuilder {
+	b := &chunkStatsBuilder{
+		values: make(map[string]*valueSet, len(chunkValueSetColumns)),
+		hashes: make(map[string]map[uint64]struct{}, len(chunkBloomColumns)),
+	}
+	for _, col := range chunkValueSetColumns {
+		b.values[col] = &valueSet{seen: make(map[string]struct{})}
+	}
+	for _, col := range chunkBloomColumns {
+		b.hashes[col] = make(map[uint64]struct{})
+	}
+	return b
+}
+
+// add folds one row in. It retains the distinct values of the value-set
+// columns while they are few, nothing else.
+func (b *chunkStatsBuilder) add(e *chunk.Entry) {
+	if b.rows == 0 {
+		b.lo, b.hi = e.Ts, e.Ts
+	}
+	b.lo, b.hi = min(b.lo, e.Ts), max(b.hi, e.Ts)
+	b.rows++
+
+	for col, set := range b.values {
+		v := entryFilterValue(e, col)
+		if _, ok := set.seen[v]; ok {
+			continue
+		}
+		if len(set.order) == maxChunkValueSet {
+			delete(b.values, col)
+			continue
+		}
+		set.seen[v] = struct{}{}
+		set.order = append(set.order, v)
+	}
+	for col, hashes := range b.hashes {
+		v := entryFilterValue(e, col)
+		if v == "" {
+			continue
+		}
+		// Sealed filters match these columns case-insensitively
+		// (strings.EqualFold), which ToLower only reproduces for ASCII; a
+		// chunk holding any non-ASCII value gets no filter for that column
+		// rather than one that could produce a false negative.
+		if !isASCII(v) {
+			delete(b.hashes, col)
+			continue
+		}
+		hashes[bloomHash(v)] = struct{}{}
+	}
+}
+
+// finish records the skip metadata in cm and returns the Bloom filters to
+// write to the chunk's sidecar.
+func (b *chunkStatsBuilder) finish(cm *ChunkMeta) map[string]*bloomFilter {
+	if b.rows == 0 {
 		return nil
 	}
-	lo, hi := entries[0].Ts, entries[0].Ts
-	for i := range entries {
-		lo, hi = min(lo, entries[i].Ts), max(hi, entries[i].Ts)
-	}
-	cm.TsRange = &[2]int64{lo, hi}
+	cm.TsRange = &[2]int64{b.lo, b.hi}
 
 	for _, col := range chunkValueSetColumns {
-		if set := chunkValueSet(entries, col); set != nil {
+		if set := b.values[col]; set != nil {
 			if cm.Values == nil {
 				cm.Values = make(map[string][]string)
 			}
-			cm.Values[col] = set
+			cm.Values[col] = set.order
 		}
 	}
 
 	filters := make(map[string]*bloomFilter)
 	for _, col := range chunkBloomColumns {
-		if f := chunkBloom(entries, col); f != nil {
-			filters[col] = f
-			cm.Filters = append(cm.Filters, col)
+		hashes := b.hashes[col]
+		if len(hashes) == 0 {
+			continue
 		}
+		f := newBloomFilter(len(hashes))
+		for h := range hashes {
+			f.addHash(h)
+		}
+		filters[col] = f
+		cm.Filters = append(cm.Filters, col)
 	}
 	return filters
 }
@@ -126,51 +197,6 @@ func termsMayMatch(f *bloomFilter, tokens []string) bool {
 		}
 	}
 	return true
-}
-
-// chunkValueSet returns the distinct values of col, or nil when there are more
-// than maxChunkValueSet of them.
-func chunkValueSet(entries []chunk.Entry, col string) []string {
-	seen := make(map[string]struct{})
-	var out []string
-	for i := range entries {
-		v := entryFilterValue(&entries[i], col)
-		if _, ok := seen[v]; ok {
-			continue
-		}
-		if len(out) == maxChunkValueSet {
-			return nil
-		}
-		seen[v] = struct{}{}
-		out = append(out, v)
-	}
-	return out
-}
-
-// chunkBloom builds a filter over col's non-empty values. Sealed filters match
-// these columns case-insensitively (strings.EqualFold), which ToLower only
-// reproduces for ASCII; a chunk holding any non-ASCII value gets no filter for
-// that column rather than one that could produce a false negative.
-func chunkBloom(entries []chunk.Entry, col string) *bloomFilter {
-	hashes := make(map[uint64]struct{})
-	for i := range entries {
-		v := entryFilterValue(&entries[i], col)
-		if v == "" {
-			continue
-		}
-		if !isASCII(v) {
-			return nil
-		}
-		hashes[bloomHash(v)] = struct{}{}
-	}
-	if len(hashes) == 0 {
-		return nil
-	}
-	f := newBloomFilter(len(hashes))
-	for h := range hashes {
-		f.addHash(h)
-	}
-	return f
 }
 
 func isASCII(s string) bool {

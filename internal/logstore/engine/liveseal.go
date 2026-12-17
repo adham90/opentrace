@@ -105,8 +105,7 @@ func (s *Store) sealLive(fullOnly bool) error {
 // trailing short chunk is left in the WAL. Caller holds sealMu.
 //
 // avail is how many rows the WAL holds after the prefix, or negative when the
-// caller does not know. Knowing it sizes the batch exactly once, instead of
-// growing a slice of 600-byte entries by doubling on every seal, and lets a
+// caller does not know. Knowing it sizes each chunk's columns once and lets a
 // volume-triggered seal stop before reading a tail it would only discard.
 func (s *Store) extendLive(ls *liveSegment, limit int64, avail, chunkRows int, fullOnly bool) error {
 	f, err := os.Open(ls.walPath)
@@ -124,7 +123,7 @@ func (s *Store) extendLive(ls *liveSegment, limit int64, avail, chunkRows int, f
 	sc := wal.NewScanner(bufio.NewReaderSize(r, walReadBufferBytes))
 
 	rows, offset := ls.rows, ls.offset
-	var batch []chunk.Entry
+	var row chunk.Entry
 	var werr error
 	for {
 		// A physical chunk never crosses a logical ID-chunk boundary, as in
@@ -136,25 +135,20 @@ func (s *Store) extendLive(ls *liveSegment, limit int64, avail, chunkRows int, f
 				break
 			}
 			target = min(target, left)
-			if cap(batch) < target {
-				batch = make([]chunk.Entry, 0, target)
-			}
-			batch = sc.NextBatch(batch[:0], target)
-		} else {
-			batch = nextBatchGrowing(sc, batch[:0], target)
 		}
-		if len(batch) == 0 || (fullOnly && len(batch) < target) {
+		cw := newChunkWriter(target)
+		n := cw.fill(sc, target, &row)
+		if n == 0 || (fullOnly && n < target) {
 			break
 		}
-		if want := IDForPosition(ls.hour, rows); batch[0].ID != want {
-			werr = fmt.Errorf("live seal: WAL row %d has id %d, want %d", rows, batch[0].ID, want)
+		if want := IDForPosition(ls.hour, rows); cw.firstID() != want {
+			werr = fmt.Errorf("live seal: WAL row %d has id %d, want %d", rows, cw.firstID(), want)
 			break
 		}
-		if werr = writeChunk(ls.dir, len(ls.acc.meta.Chunks), batch, ls.acc.meta); werr != nil {
+		if werr = cw.write(ls.dir, ls.acc); werr != nil {
 			break
 		}
-		ls.acc.add(batch)
-		rows += len(batch)
+		rows += n
 		offset = ls.offset + sc.Consumed()
 	}
 	if werr == nil && sc.Err() != nil {
@@ -296,19 +290,4 @@ func clearUncommittedChunks(dir string) {
 		return
 	}
 	removeChunkFiles(dir)
-}
-
-// nextBatchGrowing is Scanner.NextBatch for a slice that grows as needed: a
-// progressive seal usually has far fewer rows waiting than a full chunk, and
-// preallocating a chunk's worth of entries for each one would cost more than
-// the rows it reads.
-func nextBatchGrowing(sc *wal.Scanner, dst []chunk.Entry, n int) []chunk.Entry {
-	for len(dst) < n {
-		var e chunk.Entry
-		if !sc.Next(&e) {
-			break
-		}
-		dst = append(dst, e)
-	}
-	return dst
 }
