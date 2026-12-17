@@ -62,13 +62,21 @@ func DecodeCeiling(count, perValueBytes int) int {
 }
 
 // encoderWindowBytes caps the shared encoder's match window. Each of its
-// codecConcurrency block states keeps a history buffer sized from the window
-// for the life of the process: at the default 8MB window that was ~11MB per
-// state, ~110MB retained on a 10-core machine from the first seal on. Column
-// blocks gain almost nothing from matches further back than 1MB (a sealed
-// hour's columns grow by 0.15%), and frames stay standard zstd, readable by
-// every decoder.
+// block states keeps a history buffer sized from the window for the life of
+// the process: at the default 8MB window that was ~11MB per state, ~110MB
+// retained on a 10-core machine from the first seal on. Column blocks gain
+// almost nothing from matches further back than 1MB (a sealed hour's columns
+// grow by 0.15%), and frames stay standard zstd, readable by every decoder.
 const encoderWindowBytes = 1 << 20
+
+// encoderConcurrency is how many block states the shared encoder holds. Every
+// state is allocated up front with its ~1.3MB of match tables and keeps its
+// history buffer once used, so sizing it to GOMAXPROCS pinned ~14MB of tables
+// plus ~1.2MB of history per state used — the largest object in the live heap
+// once progressive sealing encodes during ingest. Encoding is never parallel
+// in practice: seals are serialized by the store, and WAL body compression
+// runs under the WAL writer's lock. Two states let those two overlap.
+const encoderConcurrency = 2
 
 // Shared zstd encoder — allocating these is expensive.
 var (
@@ -80,11 +88,11 @@ var (
 	decoderPool sync.Map // int bucket -> *zstd.Decoder
 )
 
-// codecConcurrency sizes the pooled block states inside the shared encoder and
-// decoder. DecodeAll/EncodeAll take one state from a channel of this size, so
-// concurrency 1 serialized every compression call in the process: dozens of
-// column reads per chunk across all concurrent searches queued behind a single
-// state. Size it to the available CPUs instead.
+// codecConcurrency sizes the pooled block states inside each shared decoder.
+// DecodeAll takes one state from a channel of this size, so concurrency 1
+// serialized every decompression call in the process: dozens of column reads
+// per chunk across all concurrent searches queued behind a single state. Size
+// it to the available CPUs instead.
 func codecConcurrency() int {
 	n := runtime.GOMAXPROCS(0)
 	if n < 1 {
@@ -98,7 +106,7 @@ func zstdEncoder() *zstd.Encoder {
 		var err error
 		sharedEnc, err = zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(codecConcurrency()),
+			zstd.WithEncoderConcurrency(encoderConcurrency),
 			zstd.WithWindowSize(encoderWindowBytes),
 			zstd.WithLowerEncoderMem(true),
 		)
