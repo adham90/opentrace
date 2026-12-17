@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -18,6 +19,29 @@ import (
 // and retention prunes. Format with this helper instead.
 func rfc3339(t time.Time) string {
 	return t.UTC().Format(time.RFC3339)
+}
+
+// batchChunkRows caps the rows one multi-row statement carries, keeping a
+// single statement's SQL text bounded however large the ingest batch is.
+const batchChunkRows = 200
+
+// valuesPlaceholders renders "(?, ?), (?, ?)" for rows tuples of cols
+// placeholders each.
+func valuesPlaceholders(rows, cols int) string {
+	tuple := "(" + strings.TrimSuffix(strings.Repeat("?, ", cols), ", ") + ")"
+	return strings.TrimSuffix(strings.Repeat(tuple+", ", rows), ", ")
+}
+
+// chunkBounds calls fn with [start, end) bounds of at most batchChunkRows over n
+// items, stopping at the first error.
+func chunkBounds(n int, fn func(start, end int) error) error {
+	for start := 0; start < n; start += batchChunkRows {
+		end := min(start+batchChunkRows, n)
+		if err := fn(start, end); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // boolToInt64 converts a Go bool to SQLite INTEGER (0/1).

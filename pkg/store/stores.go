@@ -20,4 +20,5 @@ type Stores struct {
 	ErrorImpactStore ErrorImpactStore
 	CodeEntityStore  CodeEntityStore
 	DeployStore      DeployStore
+	PostIngestStore  PostIngestStore
 }

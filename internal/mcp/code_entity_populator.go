@@ -73,36 +73,58 @@ func PopulateFromErrorLog(ctx context.Context, ces store.CodeEntityStore, entry 
 	if ces == nil {
 		return
 	}
-
-	service := entry.Service
-
-	// Extract from backtrace field
-	backtrace := ""
-	if entry.Metadata != nil {
-		if bt, ok := entry.Metadata["backtrace"].(string); ok {
-			backtrace = bt
-		}
-	}
-
-	// Also use SourceFile if available
-	if entry.SourceFile != "" {
-		if err := ces.IncrementError(ctx, store.CodeEntityFile, entry.SourceFile, service); err != nil {
-			slog.Debug("code_entity_populator: IncrementError failed", "error", err, "file", entry.SourceFile)
-		}
-	}
-
-	if backtrace == "" {
-		return
-	}
-
-	paths := ExtractFilePaths(backtrace)
-	for _, path := range paths {
-		if path == entry.SourceFile {
-			continue // already counted
-		}
-		if err := ces.IncrementError(ctx, store.CodeEntityFile, path, service); err != nil {
+	for _, path := range ErrorLogFilePaths(entry) {
+		if err := ces.IncrementError(ctx, store.CodeEntityFile, path, entry.Service); err != nil {
 			slog.Debug("code_entity_populator: IncrementError failed", "error", err, "file", path)
 		}
 	}
 }
 
+// ErrorLogFilePaths returns the source files an error log points at, each
+// once: its source_file first, then the project files in its backtrace.
+func ErrorLogFilePaths(entry store.LogEntry) []string {
+	var paths []string
+	if entry.SourceFile != "" {
+		paths = append(paths, entry.SourceFile)
+	}
+	backtrace, _ := entry.Metadata["backtrace"].(string)
+	if backtrace == "" {
+		return paths
+	}
+	for _, path := range ExtractFilePaths(backtrace) {
+		if path != entry.SourceFile {
+			paths = append(paths, path)
+		}
+	}
+	return paths
+}
+
+// CodeEntityErrorHits counts, per (file, service), how many of a batch's
+// error/fatal entries point at each source file — the batched equivalent of
+// calling PopulateFromErrorLog on each of them.
+func CodeEntityErrorHits(entries []store.LogEntry) []store.CodeEntityErrorHit {
+	type key struct{ path, service string }
+	var hits []store.CodeEntityErrorHit
+	index := make(map[key]int)
+	for i := range entries {
+		e := &entries[i]
+		if e.Level != "error" && e.Level != "fatal" {
+			continue
+		}
+		for _, path := range ErrorLogFilePaths(*e) {
+			k := key{path, e.Service}
+			if at, ok := index[k]; ok {
+				hits[at].Count++
+				continue
+			}
+			index[k] = len(hits)
+			hits = append(hits, store.CodeEntityErrorHit{
+				EntityType: store.CodeEntityFile,
+				EntityName: path,
+				Service:    e.Service,
+				Count:      1,
+			})
+		}
+	}
+	return hits
+}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -539,83 +538,12 @@ func TestFlatIngest_CapsOversizedFields(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Issues 10 & 11: queue durability
-// ---------------------------------------------------------------------------
-
-// TestEnqueue_OverflowIsAllOrNothing asserts that a batch which does not fit is
-// never split between the buffer and a synchronous insert: on insert failure
-// nothing may already be buffered, otherwise a client retry duplicates rows.
-func TestEnqueue_OverflowIsAllOrNothing(t *testing.T) {
-	ms := &queueMockLogStore{}
-	q := NewQueue(ms, QueueConfig{MaxQueueSize: 4, MaxBatchSize: 100, FlushInterval: time.Hour})
-	defer q.Stop()
-
-	// Fill 3 of 4 slots.
-	if _, err := q.Enqueue(context.Background(), makeEntries(3)); err != nil {
-		t.Fatalf("fill: %v", err)
-	}
-	// Now make the store fail and push a batch that cannot fit.
-	ms.mu.Lock()
-	ms.batchErr = errors.New("SQLITE_BUSY")
-	ms.mu.Unlock()
-
-	batch := makeEntries(10)
-	_, err := q.Enqueue(context.Background(), batch)
-	if err == nil {
-		t.Fatal("expected the sync-insert error to surface")
-	}
-	// The failing batch must not be partially buffered: the only thing that may
-	// remain is the earlier flush's re-queued content, never a prefix of `batch`.
-	if depth := q.QueueDepth(); depth > 3 {
-		t.Fatalf("queue depth = %d: part of the failed batch was buffered", depth)
-	}
-}
-
-// TestFlushBatch_RequeuesOnFailure asserts a failed flush is retried rather
-// than silently discarded.
-func TestFlushBatch_RequeuesOnFailure(t *testing.T) {
-	ms := &queueMockLogStore{batchErr: errors.New("disk full")}
-	q := NewQueue(ms, QueueConfig{MaxQueueSize: 100, MaxBatchSize: 100, FlushInterval: time.Hour})
-
-	if _, err := q.Enqueue(context.Background(), makeEntries(5)); err != nil {
-		t.Fatalf("enqueue: %v", err)
-	}
-	q.Flush()
-
-	if got := q.FlushCount(); got != flushMaxAttempts {
-		t.Errorf("flush attempts = %d, want %d", got, flushMaxAttempts)
-	}
-	if depth := q.QueueDepth(); depth != 5 {
-		t.Fatalf("queue depth after failed flush = %d, want 5 (entries must be re-queued)", depth)
-	}
-	if q.DropCount() != 0 {
-		t.Errorf("drop count = %d, want 0", q.DropCount())
-	}
-
-	// Recover: the re-queued entries must land on the next flush.
-	ms.mu.Lock()
-	ms.batchErr = nil
-	ms.mu.Unlock()
-	q.Flush()
-
-	if ms.totalInserted() < 5 {
-		t.Errorf("re-queued entries never persisted (inserted %d)", ms.totalInserted())
-	}
-	if q.QueueDepth() != 0 {
-		t.Errorf("queue depth = %d, want 0", q.QueueDepth())
-	}
-	q.Stop()
-}
-
 // TestStoreAndRespond_BatchIDBypassesQueue asserts a batch carrying an
 // X-Batch-ID is written synchronously, so RecordBatch (which permanently
 // suppresses the SDK's retry) only ever follows a durable write.
 func TestStoreAndRespond_BatchIDBypassesQueue(t *testing.T) {
 	ls := &mockLogStore{}
-	q := NewQueue(&queueMockLogStore{}, QueueConfig{MaxQueueSize: 100, MaxBatchSize: 100, FlushInterval: time.Hour})
-	defer q.Stop()
-	h := &Handler{LogStore: ls, Queue: q}
+	h := &Handler{LogStore: ls}
 
 	req := httptest.NewRequest("POST", "/api/logs", bytes.NewBufferString(`{"level":"info","message":"m"}`))
 	req.Header.Set("Content-Type", "application/json")
@@ -631,26 +559,6 @@ func TestStoreAndRespond_BatchIDBypassesQueue(t *testing.T) {
 	}
 	if len(ls.recordedBatches) != 1 {
 		t.Fatalf("batch not recorded")
-	}
-	if q.QueueDepth() != 0 {
-		t.Errorf("queue depth = %d, want 0", q.QueueDepth())
-	}
-}
-
-// TestStoreAndRespond_NoBatchIDUsesQueue keeps the async path alive for
-// un-batched traffic.
-func TestStoreAndRespond_NoBatchIDUsesQueue(t *testing.T) {
-	ms := &queueMockLogStore{}
-	q := NewQueue(ms, QueueConfig{MaxQueueSize: 100, MaxBatchSize: 100, FlushInterval: time.Hour})
-	defer q.Stop()
-	h := &Handler{LogStore: &mockLogStore{}, Queue: q}
-
-	rec := post(t, h, "/api/logs", `{"level":"info","message":"m"}`, "application/json", false)
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d", rec.Code)
-	}
-	if q.QueueDepth() != 1 {
-		t.Errorf("queue depth = %d, want 1", q.QueueDepth())
 	}
 }
 

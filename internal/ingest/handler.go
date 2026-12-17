@@ -49,12 +49,12 @@ type Handler struct {
 	ErrorImpactStore store.ErrorImpactStore
 	CodeEntityStore  store.CodeEntityStore
 	DeployStore      store.DeployStore
+	PostIngestStore  store.PostIngestStore
 	DSStore          store.DataSourceStore
 	Registry         *connector.Registry
 	Cfg              *config.Config
 	WatchStream      WatchStreamEvaluator
 	AutoWatch        AutoWatcher
-	Queue            *Queue
 
 	logsConnMu sync.Mutex
 
@@ -311,29 +311,17 @@ func (h *Handler) checkBatchDup(w http.ResponseWriter, r *http.Request) (batchID
 	return batchID, false
 }
 
-// storeAndRespond applies sampling rules, inserts the entries (via the async
-// queue when configured), records the batch ID, fires post-insert side-effects
-// (error grouping, watch evaluation), and writes the ingest response. Shared by
-// the nested (/api/logs) and flat (/api/v2/logs) handlers so both SDKs get
-// identical treatment.
+// storeAndRespond applies sampling rules, inserts the entries, records the
+// batch ID, fires post-insert side-effects (error grouping, watch evaluation),
+// and writes the ingest response. Shared by the nested (/api/logs) and flat
+// (/api/v2/logs) handlers so both SDKs get identical treatment.
 func (h *Handler) storeAndRespond(w http.ResponseWriter, r *http.Request, logEntries []store.LogEntry, batchID string) {
 	originalCount := len(logEntries)
 	if h.SettingsStore != nil {
 		logEntries = h.cachedSamplingRules(r.Context()).apply(logEntries)
 	}
 
-	// Use the async ingest queue when configured, EXCEPT for batches that carry
-	// an X-Batch-ID: recording a batch permanently suppresses the SDK's retry of
-	// it, so the batch must not be recorded until the data is actually durable.
-	// Enqueue only buffers, so acking a buffered batch made a later flush failure
-	// unrecoverable — the retry would be answered with {"deduplicated": true}.
-	var count int
-	var err error
-	if h.Queue != nil && batchID == "" {
-		count, err = h.Queue.Enqueue(r.Context(), logEntries)
-	} else {
-		count, err = h.LogStore.BatchInsert(r.Context(), logEntries)
-	}
+	count, err := h.LogStore.BatchInsert(r.Context(), logEntries)
 	if err != nil {
 		server.WriteError(w, http.StatusInternalServerError, "failed to insert logs")
 		return
@@ -458,17 +446,23 @@ func (h *Handler) ensureLogsConnector(ctx context.Context) {
 	slog.Info("auto-registered logs connector", "data_source_id", dsID.ID)
 }
 
+// postIngestTimeout bounds one batch's side effects. The HTTP request context
+// is already done by the time they run.
+const postIngestTimeout = 30 * time.Second
+
 // processAfterInsert runs all post-ingestion side-effects in a single goroutine.
-// Uses context.Background() since the HTTP request context is already done.
 //
 // It is called with the SAME slice that was handed to LogStore.BatchInsert, so
 // entry IDs assigned by the store are visible here and flow into
-// ErrorGroupStore.Upsert (error_groups.last_log_id) and
-// ErrorImpactStore.TrackImpact (error_impacts.last_log_id). A store whose
+// error_groups.last_log_id and error_impacts.last_log_id. A store whose
 // BatchInsert does not write IDs back into the slice leaves both linkages
 // unset — see TestProcessAfterInsert_PropagatesAssignedLogIDs.
+//
+// With a PostIngestStore wired (the server), every metadata write for the batch
+// lands in one transaction; without one (embedded use, unit tests) each store
+// is called in turn.
 func (h *Handler) processAfterInsert(entries []store.LogEntry) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), postIngestTimeout)
 	defer cancel()
 
 	// Evaluate watch rules reactively.
@@ -476,39 +470,73 @@ func (h *Handler) processAfterInsert(entries []store.LogEntry) {
 		h.WatchStream.OnLogsReceived(entries)
 	}
 
-	// Upsert error groups and track user impact.
-	if h.ErrorGroupStore != nil {
-		if batch, ok := h.ErrorGroupStore.(interface {
-			UpsertBatch(context.Context, []store.LogEntry) error
-		}); ok {
-			if err := batch.UpsertBatch(ctx, entries); err != nil {
-				slog.Warn("batching error group updates failed", "error", err, "entries", len(entries))
-			}
-		} else {
-			for _, e := range entries {
-				if e.ErrorFingerprint != "" {
-					_ = h.ErrorGroupStore.Upsert(ctx, e)
-				}
-			}
+	sightings := distinctSightings(entries)
+	if h.PostIngestStore != nil {
+		batch := store.PostIngestBatch{
+			Entries:          entries,
+			CodeEntityErrors: mcpserver.CodeEntityErrorHits(entries),
+			Deploys:          deploysFrom(sightings),
 		}
-		if h.ErrorImpactStore != nil {
-			if batch, ok := h.ErrorImpactStore.(interface {
-				TrackImpactBatch(context.Context, []store.LogEntry) error
-			}); ok {
-				if err := batch.TrackImpactBatch(ctx, entries); err != nil {
-					slog.Warn("batching error impact updates failed", "error", err, "entries", len(entries))
-				}
-			} else {
-				for _, e := range entries {
-					if e.ErrorFingerprint != "" && e.UserID != "" {
-						_ = h.ErrorImpactStore.TrackImpact(ctx, e.ErrorFingerprint, e.Environment, e.UserID, e.Metadata, e.ID, e.Service)
-					}
-				}
-			}
+		if err := h.PostIngestStore.ApplyPostIngest(ctx, batch); err != nil {
+			slog.Warn("applying post-ingest metadata failed", "error", err, "entries", len(entries))
 		}
+	} else {
+		h.applyPerStore(ctx, entries, sightings)
 	}
 
-	// Populate code entities from error stack traces.
+	// Arm the automatic watches. A service reporting for the first time and a
+	// commit deploying for the first time are both visible here, and both are
+	// moments where monitoring should exist without anyone remembering to ask
+	// for it.
+	if h.AutoWatch != nil {
+		for _, s := range sightings {
+			h.AutoWatch.Observe(ctx, s.Service, s.Environment, s.CommitHash)
+		}
+	}
+}
+
+// distinctSightings returns each (commit, service, environment) in the batch
+// once, in first-seen order, stamped with its first timestamp.
+//
+// The SDK stamps every log with the commit it is running, so a hash we have
+// not seen before for a (service, env) is the deploy — nothing to configure
+// and no webhook to miss.
+//
+// ponytail: deduped within the batch only; the store's INSERT OR IGNORE
+// absorbs repeats across batches. Add a process-level LRU if the write volume
+// ever shows up in a profile.
+func distinctSightings(entries []store.LogEntry) []store.Deploy {
+	seen := make(map[store.Deploy]struct{})
+	var sightings []store.Deploy
+	for i := range entries {
+		e := &entries[i]
+		key := store.Deploy{CommitHash: e.CommitHash, Service: e.Service, Environment: e.Environment}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		key.FirstSeenAt = e.Timestamp
+		sightings = append(sightings, key)
+	}
+	return sightings
+}
+
+// deploysFrom keeps the sightings that carry a commit — the deploy markers.
+func deploysFrom(sightings []store.Deploy) []store.Deploy {
+	deploys := make([]store.Deploy, 0, len(sightings))
+	for _, s := range sightings {
+		if s.CommitHash != "" {
+			deploys = append(deploys, s)
+		}
+	}
+	return deploys
+}
+
+// applyPerStore is the fallback when no PostIngestStore is wired: each store
+// is updated on its own, batched where the store offers a batch method.
+func (h *Handler) applyPerStore(ctx context.Context, entries []store.LogEntry, sightings []store.Deploy) {
+	h.applyErrorGroups(ctx, entries)
+
 	if h.CodeEntityStore != nil {
 		for _, e := range entries {
 			if e.Level == "error" || e.Level == "fatal" {
@@ -517,48 +545,57 @@ func (h *Handler) processAfterInsert(entries []store.LogEntry) {
 		}
 	}
 
-	// Record deploy markers. The SDK stamps every log with the commit it is
-	// running, so a hash we have not seen before for a (service, env) is the
-	// deploy — nothing to configure and no webhook to miss.
-	//
-	// ponytail: deduped within the batch only; the store's INSERT OR IGNORE
-	//   absorbs repeats across batches. Add a process-level LRU if the write
-	//   volume ever shows up in a profile.
-	//
-	// The same pass arms the automatic watches: a service reporting for the
-	// first time and a commit deploying for the first time are both visible
-	// here, and both are moments where monitoring should exist without anyone
-	// remembering to ask for it.
-	if h.DeployStore != nil || h.AutoWatch != nil {
-		seen := make(map[store.Deploy]struct{})
-		deploys := make([]store.Deploy, 0)
-		for _, e := range entries {
-			key := store.Deploy{CommitHash: e.CommitHash, Service: e.Service, Environment: e.Environment}
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			if h.AutoWatch != nil {
-				h.AutoWatch.Observe(ctx, e.Service, e.Environment, e.CommitHash)
-			}
-			if h.DeployStore == nil || e.CommitHash == "" {
-				continue
-			}
-			key.FirstSeenAt = e.Timestamp
-			deploys = append(deploys, key)
+	if h.DeployStore == nil {
+		return
+	}
+	deploys := deploysFrom(sightings)
+	if batch, ok := h.DeployStore.(interface {
+		RecordBatch(context.Context, []store.Deploy) error
+	}); ok {
+		if err := batch.RecordBatch(ctx, deploys); err != nil {
+			slog.Warn("recording deploy markers failed", "error", err, "deploys", len(deploys))
 		}
-		if batch, ok := h.DeployStore.(interface {
-			RecordBatch(context.Context, []store.Deploy) error
-		}); ok {
-			if err := batch.RecordBatch(ctx, deploys); err != nil {
-				slog.Warn("recording deploy markers failed", "error", err, "deploys", len(deploys))
+		return
+	}
+	for _, deploy := range deploys {
+		if err := h.DeployStore.Record(ctx, deploy); err != nil {
+			slog.Warn("recording deploy marker failed", "error", err, "commit", deploy.CommitHash)
+		}
+	}
+}
+
+// applyErrorGroups upserts error groups and tracks user impact.
+func (h *Handler) applyErrorGroups(ctx context.Context, entries []store.LogEntry) {
+	if h.ErrorGroupStore == nil {
+		return
+	}
+	if batch, ok := h.ErrorGroupStore.(interface {
+		UpsertBatch(context.Context, []store.LogEntry) error
+	}); ok {
+		if err := batch.UpsertBatch(ctx, entries); err != nil {
+			slog.Warn("batching error group updates failed", "error", err, "entries", len(entries))
+		}
+	} else {
+		for _, e := range entries {
+			if e.ErrorFingerprint != "" {
+				_ = h.ErrorGroupStore.Upsert(ctx, e)
 			}
-		} else if h.DeployStore != nil {
-			for _, deploy := range deploys {
-				if err := h.DeployStore.Record(ctx, deploy); err != nil {
-					slog.Warn("recording deploy marker failed", "error", err, "commit", deploy.CommitHash)
-				}
-			}
+		}
+	}
+	if h.ErrorImpactStore == nil {
+		return
+	}
+	if batch, ok := h.ErrorImpactStore.(interface {
+		TrackImpactBatch(context.Context, []store.LogEntry) error
+	}); ok {
+		if err := batch.TrackImpactBatch(ctx, entries); err != nil {
+			slog.Warn("batching error impact updates failed", "error", err, "entries", len(entries))
+		}
+		return
+	}
+	for _, e := range entries {
+		if e.ErrorFingerprint != "" && e.UserID != "" {
+			_ = h.ErrorImpactStore.TrackImpact(ctx, e.ErrorFingerprint, e.Environment, e.UserID, e.Metadata, e.ID, e.Service)
 		}
 	}
 }

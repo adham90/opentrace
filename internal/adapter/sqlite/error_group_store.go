@@ -31,26 +31,30 @@ func (s *errorGroupStore) Upsert(ctx context.Context, entry store.LogEntry) erro
 	return upsertErrorGroup(ctx, s.db, entry)
 }
 
-// UpsertBatch executes all group updates in one SQLite transaction. The SQL
-// work is unchanged, but one SDK batch no longer pays an autocommit boundary
-// for every error row.
+// UpsertBatch applies a whole batch of entries in one SQLite transaction with
+// a fixed number of statements (see writeErrorGroupDeltas). A batch without
+// error entries opens no transaction.
 func (s *errorGroupStore) UpsertBatch(ctx context.Context, entries []store.LogEntry) error {
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		for i := range entries {
-			if err := upsertErrorGroup(ctx, tx, entries[i]); err != nil {
-				return err
-			}
-		}
+	deltas := coalesceErrorGroups(entries)
+	if len(deltas) == 0 {
 		return nil
+	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return writeErrorGroupDeltas(ctx, tx, deltas)
 	})
 }
 
-func upsertErrorGroup(ctx context.Context, db bun.IDB, entry store.LogEntry) error {
+// isGroupableError reports whether an entry feeds an error group.
+func isGroupableError(entry *store.LogEntry) bool {
 	if entry.ErrorFingerprint == "" {
-		return nil
+		return false
 	}
 	level := strings.ToLower(entry.Level)
-	if level != "error" && level != "fatal" {
+	return level == "error" || level == "fatal"
+}
+
+func upsertErrorGroup(ctx context.Context, db bun.IDB, entry store.LogEntry) error {
+	if !isGroupableError(&entry) {
 		return nil
 	}
 
@@ -122,6 +126,176 @@ func upsertErrorGroup(ctx context.Context, db bun.IDB, entry store.LogEntry) err
 		}
 	}
 
+	return nil
+}
+
+// errorGroupKey identifies one error_groups row.
+type errorGroupKey struct {
+	fingerprint string
+	environment string
+}
+
+// errorGroupDelta is one error_groups row's share of an ingest batch.
+type errorGroupDelta struct {
+	first     *store.LogEntry
+	lastSeen  string
+	lastLogID sql.NullInt64
+	count     int
+}
+
+// coalesceErrorGroups folds a batch's groupable entries into one delta per
+// (fingerprint, environment), in first-seen order. The first entry supplies
+// the columns only an insert writes; the last supplies last_seen_at and
+// last_log_id — the same end state as upserting each entry in turn.
+func coalesceErrorGroups(entries []store.LogEntry) []*errorGroupDelta {
+	var deltas []*errorGroupDelta
+	index := make(map[errorGroupKey]*errorGroupDelta)
+	for i := range entries {
+		e := &entries[i]
+		if !isGroupableError(e) {
+			continue
+		}
+		key := errorGroupKey{e.ErrorFingerprint, e.Environment}
+		d, ok := index[key]
+		if !ok {
+			d = &errorGroupDelta{first: e}
+			index[key] = d
+			deltas = append(deltas, d)
+		}
+		d.lastSeen = rfc3339(e.Timestamp)
+		d.lastLogID = sql.NullInt64{}
+		if e.ID > 0 {
+			d.lastLogID = sql.NullInt64{Int64: e.ID, Valid: true}
+		}
+		d.count++
+	}
+	return deltas
+}
+
+// upsertErrorGroups applies a batch's error entries on db (normally a tx).
+func upsertErrorGroups(ctx context.Context, db bun.IDB, entries []store.LogEntry) error {
+	deltas := coalesceErrorGroups(entries)
+	if len(deltas) == 0 {
+		return nil
+	}
+	return writeErrorGroupDeltas(ctx, db, deltas)
+}
+
+// errorGroupInsertCols is the column count of the batched error_groups insert.
+const errorGroupInsertCols = 12
+
+// writeErrorGroupDeltas writes coalesced deltas with one multi-row upsert, one
+// seen_in_envs refresh and one reopen pass per chunk, instead of three
+// statements per error entry.
+func writeErrorGroupDeltas(ctx context.Context, db bun.IDB, deltas []*errorGroupDelta) error {
+	return chunkBounds(len(deltas), func(start, end int) error {
+		chunk := deltas[start:end]
+		args := make([]any, 0, len(chunk)*errorGroupInsertCols)
+		for _, d := range chunk {
+			e := d.first
+			args = append(args,
+				e.ErrorFingerprint, e.Service, e.Environment,
+				e.ExceptionClass, truncate(e.Message, 500),
+				e.SourceFile, e.SourceLine, rfc3339(e.Timestamp), d.lastSeen, d.lastLogID, d.count,
+				`["`+e.Environment+`"]`,
+			)
+		}
+		_, err := db.NewRaw(`
+			INSERT INTO error_groups (fingerprint, service, environment, exception_class, message,
+				source_file, source_line, first_seen_at, last_seen_at, last_log_id, occurrence_count,
+				seen_in_envs)
+			VALUES `+valuesPlaceholders(len(chunk), errorGroupInsertCols)+`
+			ON CONFLICT(fingerprint, environment) DO UPDATE SET
+				occurrence_count = occurrence_count + excluded.occurrence_count,
+				last_seen_at = excluded.last_seen_at,
+				last_log_id = excluded.last_log_id`,
+			args...,
+		).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("upsert error groups: %w", err)
+		}
+		if err := refreshSeenInEnvs(ctx, db, chunk); err != nil {
+			return err
+		}
+		return reopenResolvedGroups(ctx, db, chunk)
+	})
+}
+
+// refreshSeenInEnvs rewrites seen_in_envs on every row of each fingerprint in
+// the chunk to the full set of environments it has appeared in.
+func refreshSeenInEnvs(ctx context.Context, db bun.IDB, chunk []*errorGroupDelta) error {
+	seen := make(map[string]struct{}, len(chunk))
+	fps := make([]any, 0, len(chunk))
+	for _, d := range chunk {
+		fp := d.first.ErrorFingerprint
+		if _, dup := seen[fp]; dup {
+			continue
+		}
+		seen[fp] = struct{}{}
+		fps = append(fps, fp)
+	}
+	_, err := db.NewRaw(`
+		UPDATE error_groups SET seen_in_envs = (
+			SELECT COALESCE(json_group_array(env), '[]') FROM (
+				SELECT DISTINCT g.environment AS env FROM error_groups AS g
+				WHERE g.fingerprint = error_groups.fingerprint
+			)
+		)
+		WHERE fingerprint IN (`+strings.TrimSuffix(strings.Repeat("?, ", len(fps)), ", ")+`)`,
+		fps...,
+	).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("updating seen_in_envs: %w", err)
+	}
+	return nil
+}
+
+// reopenResolvedGroups reopens the chunk's resolved rows and records a reopen
+// event for each.
+func reopenResolvedGroups(ctx context.Context, db bun.IDB, chunk []*errorGroupDelta) error {
+	keys := make([]any, 0, len(chunk)*2)
+	for _, d := range chunk {
+		keys = append(keys, d.first.ErrorFingerprint, d.first.Environment)
+	}
+	rows, err := db.QueryContext(ctx, `
+		UPDATE error_groups SET status = 'unresolved', reopened_count = reopened_count + 1
+		WHERE status = 'resolved' AND (fingerprint, environment) IN (VALUES `+valuesPlaceholders(len(chunk), 2)+`)
+		RETURNING fingerprint, environment`,
+		keys...,
+	)
+	if err != nil {
+		return fmt.Errorf("reopen check: %w", err)
+	}
+	var reopened []any
+	for rows.Next() {
+		var fp, env string
+		if err := rows.Scan(&fp, &env); err != nil {
+			rows.Close()
+			return fmt.Errorf("scanning reopened group: %w", err)
+		}
+		reopened = append(reopened, fp, env)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("reopen check: %w", err)
+	}
+	if len(reopened) == 0 {
+		return nil
+	}
+
+	now := rfc3339(time.Now())
+	n := len(reopened) / 2
+	args := make([]any, 0, n*5)
+	for i := 0; i < len(reopened); i += 2 {
+		args = append(args, reopened[i], reopened[i+1], "reopened", "New occurrence after resolution", now)
+	}
+	_, err = db.NewRaw(`
+		INSERT INTO error_group_events (fingerprint, environment, action, reason, created_at)
+		VALUES `+valuesPlaceholders(n, 5),
+		args...,
+	).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("insert reopen event: %w", err)
+	}
 	return nil
 }
 
