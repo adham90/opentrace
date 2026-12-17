@@ -58,7 +58,7 @@ func LogsPerformance(ctx context.Context, args map[string]any, deps LogsDeps) (*
 		if params.NPlusOneOnly {
 			hint += " No N+1 queries detected in this time range — that's good!"
 		}
-		hint += " Try extending the time_range or broadening your filters."
+		hint += " Try a longer since window or broader filters."
 		return NewToolResultText(hint), nil
 	}
 
