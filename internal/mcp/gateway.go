@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -32,7 +33,7 @@ type GatewayEntry struct {
 	ReadOnly    bool              `json:"read_only"`
 	Destructive bool              `json:"destructive,omitempty"`
 	Idempotent  bool              `json:"idempotent,omitempty"`
-	Params      map[string]string `json:"params,omitempty"` // action-specific param docs
+	Params      map[string]string `json:"params,omitempty"` // free-form docs for tools without an actionParams entry
 }
 
 // NewGateway creates a new Gateway.
@@ -60,18 +61,11 @@ func (g *Gateway) Tool() *mcp.Tool {
 	openWorld := true
 	return &mcp.Tool{
 		Name: "opentrace",
-		Description: `OpenTrace monitoring gateway. Use tool="discover" to list all tools. ` +
-			`Use tool="describe" action="<name>" for param docs. ` +
-			`Execute: tool=<name> action=<action> params={...}. ` +
-			`All tools accept "since" for time range (e.g. "1h", "24h", "7d"). ` +
-			`Add quiet=true to omit suggestions. Add detail="brief" for compact output.`,
-		InputSchema: ToolSchema(map[string]SchemaProperty{
-			"tool":   {Type: "string", Description: "Tool name, 'discover', or 'describe'"},
-			"action": {Type: "string", Description: "Action to perform (or tool name for describe)"},
-			"params": {Type: "object", Description: "Action-specific parameters (all accept 'since' for time range)"},
-			"quiet":  {Type: "boolean", Description: "Omit suggested_tools and investigation_context from response"},
-			"detail": {Type: "string", Description: "Response detail: 'brief' (compact, truncated arrays) or 'full' (default)"},
-		}, []string{"tool"}),
+		Description: `OpenTrace monitoring gateway, including actions that change state. ` +
+			`Call: tool=<name> action=<action>; the common filters are top-level arguments, anything else goes in params={...}. ` +
+			`tool="discover" lists tools; tool="describe" action="<tool>" (or "<tool>.<action>") lists each action's parameters. ` +
+			`"since" sets the time window everywhere (e.g. "1h", "24h", "7d", "last_deploy").`,
+		InputSchema: gatewayInputSchema(),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    readOnly,
 			DestructiveHint: &destructive,
@@ -79,6 +73,19 @@ func (g *Gateway) Tool() *mcp.Tool {
 			OpenWorldHint:   &openWorld,
 		},
 	}
+}
+
+// gatewayInputSchema is the input schema shared by both gateway tools: the
+// dispatch fields, the typed shared parameters, and the free-form params
+// object for everything action-specific.
+func gatewayInputSchema() map[string]any {
+	props := sharedParamProperties()
+	props["tool"] = SchemaProperty{Type: "string", Description: "Tool name, 'discover', or 'describe'"}
+	props["action"] = SchemaProperty{Type: "string", Description: "Action to perform (for describe: a tool name, or tool.action)"}
+	props["params"] = SchemaProperty{Type: "object", Description: "Other action parameters (see describe); values here win over top-level ones"}
+	props["quiet"] = SchemaProperty{Type: "boolean", Description: "Omit suggested_tools and investigation_context"}
+	props["detail"] = SchemaProperty{Type: "string", Description: "'compact' (default), 'brief' (3 items per list) or 'full' (everything, verbose)"}
+	return ToolSchema(props, []string{"tool"})
 }
 
 // ReadToolName is the read-only twin of the gateway tool. Clients can approve
@@ -118,11 +125,11 @@ func (g *Gateway) ReadTool() *mcp.Tool {
 	return &mcp.Tool{
 		Name: ReadToolName,
 		Description: `Read-only OpenTrace: logs, errors, requests, traces, users, deploys and database health from production. ` +
-			`Safe to call without asking. Execute: tool=<name> action=<action> params={...}. ` +
-			`Use tool="discover" to list tools and tool="describe" action="<name>" for parameters. ` +
-			`All tools accept "since" (e.g. "1h", "24h", "7d"). Add quiet=true to omit suggestions, detail="brief" for compact output. ` +
+			`Safe to call without asking. Call: tool=<name> action=<action>; the common filters are top-level arguments, anything else goes in params={...}. ` +
+			`tool="discover" lists tools; tool="describe" action="<tool>" (or "<tool>.<action>") lists each action's parameters. ` +
+			`"since" sets the time window everywhere (e.g. "1h", "24h", "7d", "last_deploy"). ` +
 			`Actions that change state (resolve an error, create a watch) are on the "opentrace" tool.`,
-		InputSchema: g.Tool().InputSchema,
+		InputSchema: gatewayInputSchema(),
 		Annotations: &mcp.ToolAnnotations{
 			ReadOnlyHint:    true,
 			DestructiveHint: &closedWorld,
@@ -185,7 +192,7 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 		case "", "discover":
 			return g.handleDiscover(args)
 		case "describe":
-			return g.handleDescribe(args)
+			return g.handleDescribe(args, requestedDetail(args) == detailFull)
 		}
 
 		handler, ok := g.handlers[toolName]
@@ -206,6 +213,7 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 		if params == nil {
 			params = make(map[string]any)
 		}
+		mergeSharedParams(args, params)
 		if action != "" {
 			params["action"] = action
 		}
@@ -226,88 +234,113 @@ func (g *Gateway) Handler() ToolHandlerFunc {
 			// Also check inside params for backward compat.
 			quiet, _ = params["quiet"].(bool)
 		}
-		detail, _ := args["detail"].(string)
-		if detail == "" {
-			detail, _ = params["detail"].(string)
-		}
+		detail := requestedDetail(args)
 
-		if quiet || detail == "brief" {
-			result = g.postProcess(result, quiet, detail)
-		}
-
-		return result, nil
+		return g.postProcess(result, quiet, detail), nil
 	}
 }
 
-// postProcess applies quiet mode and detail level to a tool result.
+// Response detail levels accepted by the "detail" argument.
+const (
+	detailCompact = "compact"
+	detailBrief   = "brief"
+	detailFull    = "full"
+)
+
+// requestedDetail reads the detail level from the top-level arguments or, for
+// older callers, from inside params.
+func requestedDetail(args map[string]any) string {
+	if d, _ := args["detail"].(string); d != "" {
+		return d
+	}
+	params, _ := args["params"].(map[string]any)
+	d, _ := params["detail"].(string)
+	return d
+}
+
+// postProcess shapes a successful tool result for the requested detail level
+// and quiet flag. Any detail other than "full" or "brief" means compact (see
+// compactResponse); brief additionally cuts top-level lists to three items;
+// full leaves the handler's output as it was. A JSON-object result is also
+// returned as structuredContent.
 func (g *Gateway) postProcess(result *mcp.CallToolResult, quiet bool, detail string) *mcp.CallToolResult {
 	if result == nil || result.IsError {
 		return result
 	}
 
-	// Parse the JSON text content.
 	for i, content := range result.Content {
 		tc, ok := content.(*mcp.TextContent)
 		if !ok {
 			continue
 		}
-
-		var data map[string]any
-		if err := json.Unmarshal([]byte(tc.Text), &data); err != nil {
+		data, ok := decodeObject(tc.Text)
+		if !ok {
 			continue
 		}
 
-		modified := false
-
-		// Quiet mode: remove suggested_tools and investigation_context.
-		if quiet {
-			if _, ok := data["suggested_tools"]; ok {
-				delete(data, "suggested_tools")
-				modified = true
-			}
-			if _, ok := data["investigation_context"]; ok {
+		if quiet || detail != detailFull {
+			if quiet {
+				delete(data, suggestionsKey)
 				delete(data, "investigation_context")
-				modified = true
 			}
-		}
-
-		// Brief mode: truncate arrays to 3 items, shorten messages.
-		if detail == "brief" {
-			modified = truncateForBrief(data) || modified
-		}
-
-		if modified {
-			newJSON, err := json.Marshal(data)
-			if err == nil {
+			if detail != detailFull {
+				compactResponse(data)
+			}
+			if detail == detailBrief {
+				truncateForBrief(data)
+			}
+			if out, err := encodeObject(data); err == nil {
 				// TextContent is a pointer in go-sdk, so mutate in place.
-				tc.Text = string(newJSON)
-				result.Content[i] = tc
+				tc.Text = string(out)
 			}
+		}
+		if i == 0 {
+			result.StructuredContent = json.RawMessage(tc.Text)
 		}
 	}
 
 	return result
 }
 
-// truncateForBrief truncates arrays to 3 items and adds counts.
+// truncateForBrief truncates top-level arrays to briefArrayCap items, records
+// how many there were, and reports whether anything was cut.
 func truncateForBrief(data map[string]any) bool {
 	modified := false
 	for key, val := range data {
-		switch v := val.(type) {
-		case []any:
-			if len(v) > 3 {
-				data[key] = v[:3]
-				data[key+"_total"] = len(v)
-				data[key+"_truncated"] = true
-				modified = true
-			}
+		if v, ok := val.([]any); ok && len(v) > briefArrayCap {
+			data[key] = v[:briefArrayCap]
+			data[key+"_total"] = len(v)
+			data[key+"_truncated"] = true
+			modified = true
 		}
 	}
 	return modified
 }
 
-// handleDiscover returns a compact catalog of available tools.
+// discoverTool is a tool's compact discover entry: what it is for, what it
+// can do, and which of those actions change state.
+type discoverTool struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Actions     []string `json:"actions,omitempty"`
+	Mutating    []string `json:"mutating_actions,omitempty"`
+}
+
+// compactDiscoverEntry trims a catalog entry to what an agent needs to pick a
+// tool; describe has the rest.
+func compactDiscoverEntry(e GatewayEntry) discoverTool {
+	t := discoverTool{Name: e.Name, Description: shortDescription(e.Description, e.Actions), Actions: e.Actions}
+	for _, a := range e.Actions {
+		if IsMutating(e.Name, a) {
+			t.Mutating = append(t.Mutating, a)
+		}
+	}
+	return t
+}
+
+// handleDiscover returns a catalog of available tools, grouped by category.
 func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, error) {
+	full := requestedDetail(args) == detailFull
 	categoryFilter, _ := args["action"].(string)
 
 	var filtered []GatewayEntry
@@ -321,8 +354,8 @@ func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, erro
 
 	// Group by category.
 	type categoryGroup struct {
-		Category string         `json:"category"`
-		Tools    []GatewayEntry `json:"tools"`
+		Category string `json:"category"`
+		Tools    any    `json:"tools"`
 	}
 
 	categoryOrder := make([]string, 0)
@@ -340,17 +373,22 @@ func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, erro
 
 	groups := make([]categoryGroup, 0, len(categoryOrder))
 	for _, cat := range categoryOrder {
-		groups = append(groups, categoryGroup{
-			Category: cat,
-			Tools:    grouped[cat],
-		})
+		var catTools any = grouped[cat]
+		if !full {
+			compact := make([]discoverTool, 0, len(grouped[cat]))
+			for _, e := range grouped[cat] {
+				compact = append(compact, compactDiscoverEntry(e))
+			}
+			catTools = compact
+		}
+		groups = append(groups, categoryGroup{Category: cat, Tools: catTools})
 	}
 
 	resp := map[string]any{
 		"total_tools": len(filtered),
 		"categories":  groups,
-		"usage":       `opentrace(tool="<name>", action="<action>", params={...})`,
-		"tip":         `Use tool="describe" action="<tool_name>" for full parameter documentation.`,
+		"usage":       `tool="<name>" action="<action>"; pass ` + sharedParamNames() + ` top-level, anything else in params={...}`,
+		"tip":         `tool="describe" action="<tool>" (or "<tool>.<action>") lists each action's parameters.`,
 	}
 
 	data, err := json.Marshal(resp)
@@ -360,35 +398,81 @@ func (g *Gateway) handleDiscover(args map[string]any) (*mcp.CallToolResult, erro
 	return NewToolResultText(string(data)), nil
 }
 
-// handleDescribe returns full parameter documentation for a specific tool.
-// Item 3: Schema-on-demand — avoids embedding all schemas in the gateway description.
-func (g *Gateway) handleDescribe(args map[string]any) (*mcp.CallToolResult, error) {
-	targetTool, _ := args["action"].(string)
-	if targetTool == "" {
+// handleDescribe returns parameter documentation for one tool, or for one
+// action when asked for "<tool>.<action>". Parameter lists come from the
+// actionParams table, so they always match what the handlers read.
+func (g *Gateway) handleDescribe(args map[string]any, full bool) (*mcp.CallToolResult, error) {
+	target, _ := args["action"].(string)
+	if target == "" {
 		return NewToolResultError("specify the tool name in the action parameter: tool=\"describe\" action=\"logs\""), nil
 	}
+	toolName, onlyAction, _ := strings.Cut(target, ".")
 
-	for _, e := range g.entries {
-		if e.Name == targetTool {
-			resp := map[string]any{
-				"name":        e.Name,
-				"description": e.Description,
-				"category":    e.Category,
-				"access":      e.Access,
-				"read_only":   e.ReadOnly,
-				"destructive": e.Destructive,
-				"idempotent":  e.Idempotent,
-			}
-			if len(e.Actions) > 0 {
-				resp["actions"] = e.Actions
-			}
-			if len(e.Params) > 0 {
-				resp["params"] = e.Params
-			}
-			data, _ := json.Marshal(resp)
-			return NewToolResultText(string(data)), nil
+	var entry *GatewayEntry
+	for i := range g.entries {
+		if g.entries[i].Name == toolName {
+			entry = &g.entries[i]
+			break
 		}
 	}
+	if entry == nil {
+		return NewToolResultError(fmt.Sprintf("unknown tool %q. Use tool=\"discover\" to see available tools.", toolName)), nil
+	}
 
-	return NewToolResultError(fmt.Sprintf("unknown tool %q. Use tool=\"discover\" to see available tools.", targetTool)), nil
+	actions := entry.Actions
+	if onlyAction != "" {
+		if !slices.Contains(actions, onlyAction) {
+			return NewToolResultError(fmt.Sprintf("unknown action %q for %s. Actions: %s",
+				onlyAction, toolName, strings.Join(actions, ", "))), nil
+		}
+		actions = []string{onlyAction}
+	}
+
+	data, _ := json.Marshal(describeResponse(*entry, actions, full))
+	return NewToolResultText(string(data)), nil
+}
+
+// describeResponse builds the describe payload for entry restricted to actions.
+func describeResponse(e GatewayEntry, actions []string, full bool) map[string]any {
+	resp := map[string]any{
+		"name":        e.Name,
+		"description": e.Description,
+		"read_only":   e.ReadOnly,
+	}
+	if full || e.Destructive {
+		resp["destructive"] = e.Destructive
+	}
+	if full || e.Idempotent {
+		resp["idempotent"] = e.Idempotent
+	}
+	if full {
+		resp["category"] = e.Category
+		resp["access"] = e.Access
+	}
+	if len(actions) > 0 {
+		resp["actions"] = actions
+	}
+	var writes []string
+	for _, a := range actions {
+		if IsMutating(e.Name, a) {
+			writes = append(writes, a)
+		}
+	}
+	if len(writes) > 0 {
+		resp["mutating_actions"] = writes
+	}
+	perAction, shared := describeActionParams(e.Name, actions, full)
+	if len(perAction) > 0 {
+		resp["action_params"] = perAction
+	}
+	if len(shared) > 0 {
+		resp["shared_params"] = shared
+	}
+	if len(e.Params) > 0 {
+		resp["params"] = e.Params
+	}
+	if notes := notesFor(e.Name, actions); len(notes) > 0 {
+		resp["notes"] = notes
+	}
+	return resp
 }

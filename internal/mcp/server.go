@@ -15,69 +15,23 @@ import (
 )
 
 // mcpInstructions is sent to the client during the MCP initialize handshake.
-// It tells the agent how to use OpenTrace tools effectively.
-const mcpInstructions = `OpenTrace is a self-hosted observability engine. You have tools for logs, errors, database introspection, alerts, code intelligence, deep capture, and more.
+// It stays short on purpose: it is paid for in every session, and discover and
+// describe return the catalog and parameters on demand.
+const mcpInstructions = `OpenTrace holds this project's production logs, errors, requests, traces, users and deploys.
 
-Use opentrace_read for every lookup: it never changes anything, so it can run without approval. Use opentrace (same arguments) only for actions that change state: resolving or ignoring errors, creating or deleting watches and health checks, connector changes, admin operations.
+Use opentrace_read for every lookup: it never changes anything, so it runs without approval. Use opentrace (same arguments) only to change state: resolve or ignore errors, create or delete watches and health checks, connectors, admin.
 
-## Where to start
+Where to start:
+- overview action=diagnose (what is wrong), triage (what needs attention), catchup (what happened since you last looked)
+- logs action=search query="..." since="1h"
+- errors action=list, then errors action=detail fingerprint="..."
+- users action=timeline user_id="..." when a customer reports a problem
 
-- Investigating issues → overview(action: "diagnose")
-- System health → overview(action: "status")
-- What needs attention → overview(action: "triage")
-- A specific customer reports a problem → users(action: "timeline", user_id: "...")
-- What happened since you last looked → overview(action: "catchup")
-- Search logs → logs(action: "search", query: "...")
-- Check errors → errors(action: "list")
-- Before modifying a file → code(action: "risk", files: ["the/file.rb"])
-- Set up SDK for a project → setup(action: "detect") then setup(action: "guide")
+since, service, environment, query, level, limit, fingerprint, user_id and trace_id are top-level arguments; other parameters go in params. tool=describe action=<tool> lists each action's parameters.
 
-## Tools
+Follow suggested_tools in responses: their args are already filled in.
 
-- overview: status, triage, catchup, diagnose, timeline, investigate, changes, settings, notes, delete_note
-- users: timeline, errors, impact
-- logs: search, context, attributes, stats, summary, performance, trace, compare
-- errors: list, detail, investigate, impact, user_errors, ranking, resolve, ignore, reopen, new
-- database: queries, explain, tables, activity, locks, connections, indexes, schema, storage, kill_query, long_transactions
-- watches: status, create, delete, alerts, dismiss, acknowledge, investigate
-- code: risk, fragile
-- healthchecks: list, uptime, create, delete
-- connectors: list, get, create, test, update, delete
-- servers: list, query, health
-- setup: status, detect, guide, verify
-- deep_capture: request_capture, sql_captures, http_captures, email_captures, audit_trail, search_audit, search_sql, file_captures, get_pii_config, get_retention (update_pii_config, update_retention are admin only)
-
-Request performance comes from logs(action: "performance"), measured from the logs themselves.
-- admin: update_retention, users, update_role, toggle_active, delete_user, audit (admin only)
-
-Tools and actions are registered per token role — call opentrace(tool="discover") to see exactly what this token can use.
-
-## Follow suggested_tools
-
-Most tool responses include a "suggested_tools" array with pre-filled arguments for the next step. Always prefer following these suggestions over manually constructing the next call — the args are already filled in from the response data.
-
-## Watch conditions
-
-Watches support complex conditions via the "conditions" parameter (JSON object). Condition types:
-
-- threshold: {"type":"threshold","metric":"error_rate","op":"gt","value":0.05,"service":"api"}
-- relative: {"type":"relative","metric":"error_rate","op":"gt","baseline_multiple":2.0} (vs baseline)
-- delta: {"type":"delta","metric":"error_rate","op":"gt","change_pct":50,"compare_window":"1h"} (rate of change)
-- count: {"type":"count","field":"error_fingerprint","distinct":true,"op":"gt","value":10,"window":"1h"} (count distinct values)
-
-Combine with all (AND), any (OR), not:
-- {"all":[condition1, condition2]} — all must be true
-- {"any":[condition1, condition2]} — at least one must be true
-- {"not":condition} — inverts the result
-
-Metrics: error_rate, response_time, p95_response, log_count, error_count, heartbeat, sql_count, cache_hit_rate
-Operators: gt, gte, lt, lte, eq, neq
-
-Simple watches still work: watches(action:"create", metric:"error_rate", operator:"gt", threshold:0.05, service:"api")
-
-## Agent memory
-
-Use overview(action: "notes") to save and recall persistent context about services, queries, endpoints, errors, and health checks across sessions. Call overview(action: "notes") at the start of a session to recall previous context.
+Memory: overview action=notes recalls notes from earlier sessions. Read them first, and save what you learn with entity_type, entity_id and note.
 `
 
 // Deps holds the dependencies for the MCP server.

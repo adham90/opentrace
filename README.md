@@ -346,6 +346,30 @@ OpenTrace exposes its tools through two MCP tools with the same arguments: `open
 | **setup** | status, detect, guide, verify | SDK setup assistant — detects framework, provides config with API key |
 | **admin** | update_retention, users, update_role, toggle_active, delete_user, audit | User management, retention, audit log (admin only) |
 
+A call names the tool and action, and passes the common filters — `since`, `service`, `environment`, `query`, `level`, `limit`, `fingerprint`, `user_id`, `trace_id` — as typed top-level arguments; anything else goes in `params`. `tool="describe" action="errors"` (or `"errors.resolve"`) lists every action's parameters with types and which are required. Results are compact by default; pass `detail="full"` for the verbose form.
+
+The HTTP endpoint (`/mcp`, Streamable HTTP) is stateless, so a server restart or deploy never drops a connected agent. The legacy `/mcp-sse` endpoint still works for older `.mcp.json` files.
+
+### Stdio: `opentrace mcp`
+
+For clients that only speak stdio, `opentrace mcp` runs in one of two modes:
+
+- **Proxy (recommended)** — with `OPENTRACE_URL` and `OPENTRACE_MCP_TOKEN` set, it relays stdio to the running server's `/mcp` endpoint. It never opens a data directory, so it works from any machine and never competes with the server for the store.
+
+  ```json
+  {
+    "mcpServers": {
+      "opentrace": {
+        "command": "opentrace",
+        "args": ["mcp"],
+        "env": { "OPENTRACE_URL": "https://your-server.com", "OPENTRACE_MCP_TOKEN": "<your MCP token>" }
+      }
+    }
+  }
+  ```
+
+- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` then picks the user and role. Use this only on the machine that holds the data.
+
 ---
 
 ## Security
@@ -396,7 +420,7 @@ Alert delivery to Slack and Telegram is configured at runtime, not via environme
 - **Go** — single binary, no runtime dependencies, cross-compiled for Linux and macOS
 - **Custom columnar storage** — 45-column format with 6 encoding types (dictionary, sparse, delta, bitpack, varint, zstd). Binary WAL for writes, hourly seal into compressed chunks, custom inverted index for FTS.
 - **SQLite** — for platform data (users, watches, error groups, health checks). Not used for log storage.
-- **MCP** — native Model Context Protocol with Streamable HTTP and SSE transports
+- **MCP** — native Model Context Protocol: stateless Streamable HTTP, legacy SSE, and a stdio proxy (`opentrace mcp`)
 - **Pure Go** — no CGO, no system dependencies, `go build` and ship
 
 ---

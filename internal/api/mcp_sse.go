@@ -71,12 +71,12 @@ func isMCPPath(path string) bool {
 const mcpTokenInfoTTL = 5 * time.Minute
 
 // mcpTokenInfoBridge publishes the already-authenticated user as the SDK's
-// auth.TokenInfo. The StreamableHTTPHandler binds a session to the TokenInfo
-// UserID seen at initialize and rejects later requests from a different user
-// ("session user mismatch") — but that check is inert unless TokenInfo is set,
-// which our own MCPTokenAuth (srvpkg.WithUser) does not do. Without this, a
-// leaked Mcp-Session-Id lets any authenticated caller drive another user's
-// session, including an admin one.
+// auth.TokenInfo, which the SDK hands to handlers as RequestExtra.TokenInfo.
+// It also arms the SDK's "session user mismatch" check should the handler
+// ever run stateful again: that check is inert unless TokenInfo is set, which
+// our own MCPTokenAuth (srvpkg.WithUser) does not do, and without it a leaked
+// Mcp-Session-Id would let any authenticated caller drive another user's
+// session.
 //
 // It must run after MCPTokenAuth; the verifier only reads the context.
 func mcpTokenInfoBridge(next http.Handler) http.Handler {
@@ -176,21 +176,62 @@ func mcpServerForRole(admin, member *mcp.Server) func(*http.Request) *mcp.Server
 	}
 }
 
+// mcpNoKeepAlive disables the SDK's server->client keepalive pings. A
+// stateless session lives for one HTTP request and has no channel for the
+// client's reply, so a ping would fail and close the session mid tool call.
+const mcpNoKeepAlive = -1
+
+// maxActivitySessionIDLen bounds the client-supplied Mcp-Session-Id that is
+// persisted as an activity row's session. Anything longer is not an id this
+// server (or a sane client) generated.
+const maxActivitySessionIDLen = 128
+
 // setupMCPStreamableHTTP creates the Streamable HTTP server. It builds one
 // admin server and one member (read-only) server and dispatches per request
 // according to the caller's role. This replaces the deprecated SSE transport
 // per MCP spec 2025-06-18.
+//
+// The handler is stateless: every request is served on a fresh session that
+// carries everything it needs (the bearer token picks the user and role, the
+// MCP-Protocol-Version header the protocol). Nothing is kept between requests,
+// so a restart or deploy never strands a connected agent with "session not
+// found", and any replica can serve any request. Every tool is a plain
+// request/response call, so nothing is lost: the server never needs to push
+// a message to the client outside a request.
 func (s *Server) setupMCPStreamableHTTP() *mcp.StreamableHTTPHandler {
 	deps := s.mcpDeps()
-	adminSrv := mcpserver.NewConfiguredServer(deps, true, nil)
-	memberSrv := mcpserver.NewConfiguredServer(deps, false, nil)
+	adminSrv := mcpserver.NewConfiguredServer(deps, true, &mcp.ServerOptions{KeepAlive: mcpNoKeepAlive})
+	memberSrv := mcpserver.NewConfiguredServer(deps, false, &mcp.ServerOptions{KeepAlive: mcpNoKeepAlive})
 
 	return mcp.NewStreamableHTTPHandler(
 		mcpServerForRole(adminSrv, memberSrv),
-		&mcp.StreamableHTTPOptions{
-			SessionTimeout: 30 * time.Minute,
-		},
+		&mcp.StreamableHTTPOptions{Stateless: true},
 	)
+}
+
+// mcpActivitySession picks the identity MCP activity rows are grouped under.
+// A stateless transport has no server-side session, and the SDK invents a
+// random one for any request that arrives without a header, which would count
+// every curl call as its own "active session". The client's Mcp-Session-Id —
+// issued at initialize and replayed on every later request, across server
+// restarts — is used when present; otherwise the authenticated user stands
+// in, so calls from one token still group together.
+//
+// It must run after MCPTokenAuth.
+func mcpActivitySession(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.Header.Get("Mcp-Session-Id")
+		if id == "" || len(id) > maxActivitySessionIDLen {
+			id = ""
+			if u := srvpkg.UserFromContext(r.Context()); u != nil {
+				id = "user:" + u.ID
+			}
+		}
+		if id != "" {
+			r = r.WithContext(mcpserver.WithActivitySession(r.Context(), id))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // setupMCPSSE creates the legacy SSE server for backward compatibility.
