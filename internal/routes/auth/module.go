@@ -29,7 +29,7 @@ func mount(r chi.Router, deps *server.Deps) {
 		root.Get("/connect", h.handleConnectScript)
 	}
 
-	// --- Connect API (unauthenticated — for `npx opentrace connect`) ---
+	// --- Connect API (unauthenticated — for the `curl -s <server>/connect | bash` script) ---
 	if deps.APIRouter != nil {
 		api := deps.APIRouter
 		if deps.LoginLimiter != nil {

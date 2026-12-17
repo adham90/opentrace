@@ -51,7 +51,7 @@ type connectServer struct {
 	Name    string `json:"name"`
 }
 
-// handleConnect is the API endpoint for `npx opentrace connect`.
+// handleConnect is the API endpoint the connect script (`curl -s <server>/connect | bash`) calls.
 // It handles three cases:
 //  1. Zero users exist → create admin account with provided credentials
 //  2. Valid credentials → authenticate and return personal MCP token

@@ -13,7 +13,7 @@ import (
 )
 
 // runInit initializes the OpenTrace database and generates an API key.
-// No user accounts are created — the first `npx opentrace connect` creates the admin.
+// No user accounts are created — the first `curl -s <server>/connect | bash` creates the admin.
 func runInit() error {
 	config.LoadEnvFile(".env")
 
