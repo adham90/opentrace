@@ -144,20 +144,61 @@ func (g *Gateway) ReadTool() *mcp.Tool {
 func (g *Gateway) ReadHandler() ToolHandlerFunc {
 	full := g.Handler()
 	return func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args := GetArguments(request)
-		toolName, _ := args["tool"].(string)
-		action, _ := args["action"].(string)
-		if action == "" {
-			if params, ok := args["params"].(map[string]any); ok {
-				action, _ = params["action"].(string)
-			}
-		}
+		toolName, action := requestedAction(GetArguments(request))
 		if IsMutating(toolName, action) {
 			return NewToolResultError(fmt.Sprintf(
 				"%s(action: %q) changes state, so %s does not run it. Call the \"opentrace\" tool with the same arguments.",
 				toolName, action, ReadToolName)), nil
 		}
 		return full(ctx, request)
+	}
+}
+
+// requestedAction returns the tool and action a gateway call names, reading
+// the action from params for older callers.
+func requestedAction(args map[string]any) (toolName, action string) {
+	toolName, _ = args["tool"].(string)
+	action, _ = args["action"].(string)
+	if action == "" {
+		if params, ok := args["params"].(map[string]any); ok {
+			action, _ = params["action"].(string)
+		}
+	}
+	return toolName, action
+}
+
+// writesData reports whether a gateway call would write OpenTrace's own
+// data: a mutating action, or overview notes with a note to save.
+func writesData(args map[string]any) (toolName, action string, writes bool) {
+	toolName, action = requestedAction(args)
+	if IsMutating(toolName, action) {
+		return toolName, action, true
+	}
+	if toolName == "overview" && action == "notes" {
+		note, _ := args["note"].(string)
+		if params, ok := args["params"].(map[string]any); ok {
+			if v, _ := params["note"].(string); v != "" {
+				note = v
+			}
+		}
+		return toolName, action, note != ""
+	}
+	return toolName, action, false
+}
+
+// refuseDataWrites wraps a gateway handler for a server whose data directory
+// is open read-only (a local ` + "`opentrace mcp`" + ` beside the server that owns it), so
+// a write is refused up front with the way to run it instead of failing deep
+// in the store.
+func refuseDataWrites(handler ToolHandlerFunc) ToolHandlerFunc {
+	return func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if toolName, action, writes := writesData(GetArguments(request)); writes {
+			return NewToolResultError(fmt.Sprintf(
+				"%s(action: %q) changes state, and this local opentrace mcp opens the data directory read-only. "+
+					"Set OPENTRACE_URL and OPENTRACE_MCP_TOKEN to run it on the OpenTrace server.",
+				toolName, action)), nil
+		}
+		return handler(ctx, request)
 	}
 }
 

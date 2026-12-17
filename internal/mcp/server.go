@@ -56,6 +56,11 @@ type Deps struct {
 	// Nil when the agent is not configured.
 	OnCallStatus func() (lastSuccess time.Time, lastError string, runsToday int)
 
+	// ReadOnlyData marks a server whose data directory is open read-only (a
+	// local stdio server beside the process that owns it): writes are refused
+	// and no activity is logged.
+	ReadOnlyData bool
+
 	// Runtime services — created during Serve()/NewConfiguredServer(), not by callers.
 	// Exported so tests can inject them directly.
 	ActivityLogger *ActivityLogger
@@ -78,7 +83,7 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 	// created here can only be shut down by its own lifecycle ctx, which
 	// closeOnDone wires up. Callers that need deterministic shutdown (Serve)
 	// construct the logger themselves and pass it in.
-	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil {
+	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil && !deps.ReadOnlyData {
 		alCtx := deps.Ctx
 		if alCtx == nil {
 			alCtx = context.Background()
@@ -122,12 +127,18 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 	gatewayTool := gw.Tool()
 	gatewayHandler := gw.Handler()
 
+	readHandler := gw.ReadHandler()
+	if deps.ReadOnlyData {
+		gatewayHandler = refuseDataWrites(gatewayHandler)
+		readHandler = refuseDataWrites(readHandler)
+	}
+
 	// Wrap the gateway handler with metrics (tool name = "opentrace").
 	gatewayHandler = wrapWithMetrics("opentrace", gatewayHandler)
 	s.AddTool(gatewayTool, gatewayHandler)
 
 	// The read-only twin, which clients can auto-approve.
-	s.AddTool(gw.ReadTool(), wrapWithMetrics(ReadToolName, gw.ReadHandler()))
+	s.AddTool(gw.ReadTool(), wrapWithMetrics(ReadToolName, readHandler))
 
 	// Register MCP resources
 	addResources(s, deps)
@@ -195,7 +206,7 @@ func Serve(deps Deps) error {
 	// Create the activity logger here rather than letting NewConfiguredServer
 	// do it: it takes deps by value, so a logger it creates would be invisible
 	// to this function and could never be drained on exit.
-	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil {
+	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil && !deps.ReadOnlyData {
 		alCtx := deps.Ctx
 		if alCtx == nil {
 			alCtx = context.Background()

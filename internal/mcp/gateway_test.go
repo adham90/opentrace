@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -847,5 +848,49 @@ func TestGateway_DiscoverEmptyCategory(t *testing.T) {
 	cat := categories[0].(map[string]any)
 	if cat["category"] != "Other" {
 		t.Errorf("empty category should be grouped as 'Other', got %v", cat["category"])
+	}
+}
+
+// TestRefuseDataWrites: a server whose data directory is open read-only
+// refuses every mutating action and a note save on both gateway tools, before
+// the handler runs, and passes reads (including notes recall) through.
+func TestRefuseDataWrites(t *testing.T) {
+	gw := NewGateway()
+	var called []string
+	record := func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		action, _ := GetArguments(req)["action"].(string)
+		called = append(called, action)
+		return NewToolResultText("ok"), nil
+	}
+	gw.Register("errors", record, GatewayEntry{Actions: []string{"list", "resolve"}})
+	gw.Register("overview", record, GatewayEntry{Actions: []string{"notes", "status"}})
+
+	for name, handler := range map[string]ToolHandlerFunc{
+		"opentrace":  refuseDataWrites(gw.Handler()),
+		ReadToolName: refuseDataWrites(gw.ReadHandler()),
+	} {
+		called = nil
+		for _, args := range []map[string]any{
+			{"tool": "errors", "action": "resolve", "params": map[string]any{"fingerprint": "fp", "reason": "x"}},
+			{"tool": "errors", "params": map[string]any{"action": "resolve"}},
+			{"tool": "overview", "action": "notes", "params": map[string]any{"entity_type": "service", "entity_id": "api", "note": "n"}},
+		} {
+			res, err := handler(context.Background(), MakeCallToolRequest(name, args))
+			if err != nil || !res.IsError {
+				t.Fatalf("%s ran a write %v: %v %v", name, args, res, err)
+			}
+		}
+		for _, args := range []map[string]any{
+			{"tool": "errors", "action": "list"},
+			{"tool": "overview", "action": "notes", "params": map[string]any{"entity_type": "service"}},
+		} {
+			res, err := handler(context.Background(), MakeCallToolRequest(name, args))
+			if err != nil || res.IsError {
+				t.Fatalf("%s refused a read %v: %v %v", name, args, res, err)
+			}
+		}
+		if !slices.Equal(called, []string{"list", "notes"}) {
+			t.Fatalf("%s handler calls = %v, want only the reads", name, called)
+		}
 	}
 }
