@@ -385,6 +385,7 @@ func writeChunk(segDir string, ci int, entries []chunk.Entry, meta *SegmentMeta)
 		IDRange:    [2]int64{entries[0].ID, entries[len(entries)-1].ID},
 	}
 	filters := chunkStats(entries, &cm)
+	addTermFilter(filters, &cm, idxBuilder)
 	if err := writeChunkFilters(chunkFilterPath(segDir, ci), filters, cm.Filters); err != nil {
 		return fmt.Errorf("write filters %d: %w", ci, err)
 	}

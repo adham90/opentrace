@@ -99,6 +99,8 @@ func skewedQueries(truth []chunk.Entry, base time.Time) []SearchParams {
 				{Service: "worker", Level: "warn"},
 				{Env: "staging"},
 				{Query: "gamma"},
+				{Query: "1234"},
+				{Query: "gamma 77"},
 				{TraceID: truth[len(truth)/3].TraceID},
 				{UserID: "user-7"},
 				{Start: at(90 * time.Minute), End: at(150 * time.Minute)},
@@ -203,5 +205,45 @@ func TestBloomFilterHasNoFalseNegatives(t *testing.T) {
 	}
 	if rate := float64(fp) / probes; rate > 0.03 {
 		t.Fatalf("false-positive rate %.3f, want about 0.01", rate)
+	}
+}
+
+// TestTermFilterSkipsChunksWithoutTheQueryTerms: a rare full-text term must
+// rule out, from the sidecar alone, every chunk whose index cannot hold it —
+// and never one that does.
+func TestTermFilterSkipsChunksWithoutTheQueryTerms(t *testing.T) {
+	s, truth, _ := skewedStore(t, 4, 1500)
+	p := SearchParams{Query: "1233 alpha"}.prepared()
+	holding := map[int64]bool{}
+	for i := range truth {
+		if matchesParams(&truth[i], p) {
+			holding[truth[i].ID] = true
+		}
+	}
+	scanned, total := 0, 0
+	for _, seg := range s.segments.AllSegments() {
+		for i := range seg.Meta.Chunks {
+			cm := &seg.Meta.Chunks[i]
+			if !slices.Contains(cm.Filters, messageTermsFilter) {
+				t.Fatalf("chunk %s/%d has no term filter", seg.DirName, cm.Index)
+			}
+			total++
+			hasMatch := false
+			for id := range holding {
+				if id >= cm.IDRange[0] && id <= cm.IDRange[1] {
+					hasMatch = true
+				}
+			}
+			may := s.chunkMayMatchFilters(seg, cm, p)
+			if hasMatch && !may {
+				t.Fatalf("chunk %s/%d holds a match but its term filter ruled it out", seg.DirName, cm.Index)
+			}
+			if may {
+				scanned++
+			}
+		}
+	}
+	if len(holding) == 0 || scanned > len(holding)+total/10 {
+		t.Fatalf("%d matching rows; term filters left %d of %d chunks to scan", len(holding), scanned, total)
 	}
 }

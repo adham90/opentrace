@@ -223,7 +223,7 @@ func (s *Store) chunkMayMatchFilters(seg *LoadedSegment, cm *ChunkMeta, p Search
 	var filters map[string]*bloomFilter
 	for _, col := range cm.Filters {
 		want := wants[col]
-		if want == "" {
+		if want == "" && (col != messageTermsFilter || len(p.queryTokens) == 0) {
 			continue
 		}
 		if filters == nil {
@@ -233,7 +233,15 @@ func (s *Store) chunkMayMatchFilters(seg *LoadedSegment, cm *ChunkMeta, p Search
 				return true
 			}
 		}
-		if f, ok := filters[col]; ok && !f.mayContain(want) {
+		f, ok := filters[col]
+		if !ok {
+			continue
+		}
+		if col == messageTermsFilter {
+			if !termsMayMatch(f, p.queryTokens) {
+				return false
+			}
+		} else if !f.mayContain(want) {
 			return false
 		}
 	}

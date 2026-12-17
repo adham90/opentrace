@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
+	"github.com/adham90/opentrace/internal/logstore/index"
 )
 
 // Per-chunk skip metadata.
@@ -27,7 +28,10 @@ import (
 //   - the distinct values of the low-cardinality filter columns
 //     (ChunkMeta.Values) when there are few of them;
 //   - a Bloom filter per high-cardinality exact-match column, in a
-//     chunk_NNN.flt sidecar (ChunkMeta.Filters names the columns it holds).
+//     chunk_NNN.flt sidecar (ChunkMeta.Filters names the columns it holds);
+//   - in the same sidecar, a Bloom filter over the chunk's full-text terms
+//     (messageTermsFilter), so a rare-term search skips the chunks that cannot
+//     hold every query term without opening their inverted index.
 //
 // Everything is additive: segments sealed before it simply have none of it and
 // are scanned as before. Every check answers "may match" whenever the
@@ -53,6 +57,10 @@ var chunkValueSetColumns = []string{"level", "service", "env", "event_type", "er
 
 // chunkBloomColumns are the high-cardinality exact-match filter columns.
 var chunkBloomColumns = []string{"trace_id", "request_id", "user_id", "error_fingerprint"}
+
+// messageTermsFilter names the sidecar filter over a chunk's indexed message
+// terms. It is not a column, so it never collides with chunkBloomColumns.
+const messageTermsFilter = "message_terms"
 
 // entryFilterValue returns e's value for a skip-metadata column.
 func entryFilterValue(e *chunk.Entry, col string) string {
@@ -92,6 +100,32 @@ func chunkStats(entries []chunk.Entry, cm *ChunkMeta) map[string]*bloomFilter {
 		}
 	}
 	return filters
+}
+
+// addTermFilter adds a Bloom filter over the terms an index builder holds.
+// Terms are already lowercased by the tokenizer, as query tokens are; a chunk
+// with no terms gets no filter.
+func addTermFilter(filters map[string]*bloomFilter, cm *ChunkMeta, b *index.Builder) {
+	n := b.TermCount()
+	if n == 0 {
+		return
+	}
+	f := newBloomFilter(n)
+	b.Terms(func(term string) { f.addHash(bloomHash(term)) })
+	filters[messageTermsFilter] = f
+	cm.Filters = append(cm.Filters, messageTermsFilter)
+}
+
+// termsMayMatch reports whether a chunk can hold every one of tokens. The
+// inverted index ANDs query terms, so one term the filter rules out rules out
+// the chunk.
+func termsMayMatch(f *bloomFilter, tokens []string) bool {
+	for _, t := range tokens {
+		if !f.mayContain(t) {
+			return false
+		}
+	}
+	return true
 }
 
 // chunkValueSet returns the distinct values of col, or nil when there are more
