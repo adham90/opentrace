@@ -146,14 +146,11 @@ func walEntryInScope(e *chunk.Entry, start, end time.Time, service, environment 
 	return envMatches(environment, e.Env)
 }
 
-// envMatches applies the PR 2 legacy-wildcard rule: a filter is satisfied
-// when it's empty, when the row's env exactly matches, or when the row's
-// env is empty (pre-multi-env row, treated as wildcard).
+// envMatches reports whether a row's env satisfies an env filter: an empty
+// filter matches every row, otherwise the env must match exactly. Ingest
+// stamps every row with an env, so a row without one matches no env filter.
 func envMatches(filter, entryEnv string) bool {
-	if filter == "" || entryEnv == "" {
-		return true
-	}
-	return strings.EqualFold(filter, entryEnv)
+	return filter == "" || strings.EqualFold(filter, entryEnv)
 }
 
 // addWALHistogram folds unsealed entries into the minute buckets, honouring the

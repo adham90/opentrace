@@ -215,19 +215,10 @@ func filterByColumn(c *chunkColumns, colName, value string, rows []int) ([]int, 
 		return nil, fmt.Errorf("read column %s: %w", colName, err)
 	}
 
-	// For the env column, rows stored with an empty value predate multi-env
-	// enforcement and should match any env filter (see matchesParams comment).
-	// No other dict-encoded column has this semantics today.
-	legacyWildcard := colName == "env"
-
 	filtered := make([]int, 0, len(rows))
 	for k, row := range rows {
 		v, ok := values.at(k, row)
 		if !ok {
-			continue
-		}
-		if legacyWildcard && v == "" {
-			filtered = append(filtered, row)
 			continue
 		}
 		if strings.EqualFold(v, value) {
@@ -305,12 +296,7 @@ func matchesParams(e *chunk.Entry, p SearchParams) bool {
 	if p.Level != "" && !strings.EqualFold(e.Level, p.Level) {
 		return false
 	}
-	// Legacy fallback: treat entries with env="" as matching any env filter.
-	// Rows ingested before multi-env enforcement don't carry a scope; the
-	// SQL backfill rewrites them in bulk, but chunks on disk aren't
-	// rewritten until the admin runs the rebuild-logs tool, so we leak
-	// them through for now to preserve visibility.
-	if p.Env != "" && e.Env != "" && !strings.EqualFold(e.Env, p.Env) {
+	if !envMatches(p.Env, e.Env) {
 		return false
 	}
 	if p.TraceID != "" && e.TraceID != p.TraceID {
