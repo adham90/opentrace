@@ -186,6 +186,54 @@ func TestGateway_Tool(t *testing.T) {
 	}
 }
 
+func TestGateway_ReadToolIsReadOnly(t *testing.T) {
+	gw := NewGateway()
+	gw.Register("dangerous", nil, GatewayEntry{Destructive: true})
+	tool := gw.ReadTool()
+	if tool.Name != ReadToolName {
+		t.Errorf("tool name = %q, want %q", tool.Name, ReadToolName)
+	}
+	if !tool.Annotations.ReadOnlyHint || *tool.Annotations.DestructiveHint {
+		t.Errorf("read tool must advertise readOnlyHint=true and destructiveHint=false, got %+v", tool.Annotations)
+	}
+}
+
+func TestGateway_ReadHandlerRefusesMutatingActions(t *testing.T) {
+	gw := NewGateway()
+	var called []string
+	gw.Register("errors", func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		action, _ := GetArguments(req)["action"].(string)
+		called = append(called, action)
+		return NewToolResultText("ok"), nil
+	}, GatewayEntry{Actions: []string{"list", "resolve"}})
+
+	read := gw.ReadHandler()
+	res, err := read(context.Background(), MakeCallToolRequest(ReadToolName, map[string]any{
+		"tool": "errors", "action": "resolve", "params": map[string]any{"fingerprint": "fp"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatal("read tool ran a mutating action")
+	}
+	res, err = read(context.Background(), MakeCallToolRequest(ReadToolName, map[string]any{
+		"tool": "errors", "params": map[string]any{"action": "resolve"},
+	}))
+	if err != nil || !res.IsError {
+		t.Fatalf("read tool ran a mutating action passed inside params: %v %v", res, err)
+	}
+	res, err = read(context.Background(), MakeCallToolRequest(ReadToolName, map[string]any{
+		"tool": "errors", "action": "list",
+	}))
+	if err != nil || res.IsError {
+		t.Fatalf("read tool refused a read action: %v %v", res, err)
+	}
+	if len(called) != 1 || called[0] != "list" {
+		t.Fatalf("handler calls = %v, want only list", called)
+	}
+}
+
 func TestGateway_Handler_Discover(t *testing.T) {
 	gw := NewGateway()
 	gw.Register("logs", nil, GatewayEntry{

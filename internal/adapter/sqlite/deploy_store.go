@@ -34,12 +34,43 @@ func (s *deployStore) Record(ctx context.Context, d store.Deploy) error {
 	return recordDeploy(ctx, s.db, d)
 }
 
+// RecordBatch records a batch of sightings with one INSERT OR IGNORE per
+// chunk. Repeats are no-ops, so a partially applied multi-chunk batch is safe
+// to retry.
 func (s *deployStore) RecordBatch(ctx context.Context, deploys []store.Deploy) error {
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		for i := range deploys {
-			if err := recordDeploy(ctx, tx, deploys[i]); err != nil {
-				return err
+	return recordDeploys(ctx, s.db, deploys)
+}
+
+// deployInsertCols is the column count of the batched deploys insert.
+const deployInsertCols = 4
+
+// recordDeploys inserts the sightings that carry a commit hash, skipping ones
+// already recorded.
+func recordDeploys(ctx context.Context, db bun.IDB, deploys []store.Deploy) error {
+	valid := make([]store.Deploy, 0, len(deploys))
+	for _, d := range deploys {
+		if d.CommitHash != "" {
+			valid = append(valid, d)
+		}
+	}
+	now := time.Now()
+	return chunkBounds(len(valid), func(start, end int) error {
+		chunk := valid[start:end]
+		args := make([]any, 0, len(chunk)*deployInsertCols)
+		for _, d := range chunk {
+			at := d.FirstSeenAt
+			if at.IsZero() {
+				at = now
 			}
+			args = append(args, d.CommitHash, d.Service, d.Environment, rfc3339(at))
+		}
+		_, err := db.NewRaw(`
+			INSERT OR IGNORE INTO deploys (commit_hash, service, environment, first_seen_at)
+			VALUES `+valuesPlaceholders(len(chunk), deployInsertCols),
+			args...,
+		).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("recording deploys: %w", err)
 		}
 		return nil
 	})

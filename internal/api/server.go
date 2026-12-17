@@ -61,13 +61,11 @@ type Server struct {
 	healthCheckStore    store.HealthCheckStore
 	agentNoteStore      store.AgentNoteStore
 	errorImpactStore    store.ErrorImpactStore
-	traceStore          store.TraceStore
 	codeEntityStore     store.CodeEntityStore
 	deployStore         store.DeployStore
 	reliabilityProvider ReliabilityProvider
 	sseServer           *mcp.SSEHandler
 	sseAPILimiter       *RateLimiter
-	streamableServer    *mcp.StreamableHTTPHandler
 	loginLimiter        *RateLimiter
 	apiLimiter          *RateLimiter
 	ingestLimiter       *RateLimiter
@@ -111,7 +109,6 @@ type ServerDeps struct {
 	Cfg                  *config.Config
 	WatchStreamEvaluator *watcher.WatchStreamEvaluator
 	WatchMetrics         *watcher.WatchMetrics
-	IngestQueue          *ingest.Queue
 	AutoWatcher          *watcher.AutoWatcher
 	ReliabilityProvider  ReliabilityProvider
 	SharedDeps           *server.Deps
@@ -156,7 +153,6 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 		healthCheckStore:    deps.Stores.HealthCheckStore,
 		agentNoteStore:      deps.Stores.AgentNoteStore,
 		errorImpactStore:    deps.Stores.ErrorImpactStore,
-		traceStore:          deps.Stores.TraceStore,
 		codeEntityStore:     deps.Stores.CodeEntityStore,
 		deployStore:         deps.Stores.DeployStore,
 		reliabilityProvider: deps.ReliabilityProvider,
@@ -182,12 +178,11 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 		ErrorGroupStore:  deps.Stores.ErrorGroupStore,
 		ErrorImpactStore: deps.Stores.ErrorImpactStore,
 		CodeEntityStore:  deps.Stores.CodeEntityStore,
-		TraceStore:       deps.Stores.TraceStore,
 		DeployStore:      deps.Stores.DeployStore,
+		PostIngestStore:  deps.Stores.PostIngestStore,
 		DSStore:          deps.Stores.DSStore,
 		Registry:         deps.Registry,
 		Cfg:              deps.Cfg,
-		Queue:            deps.IngestQueue,
 	}
 	cfg := deps.Cfg
 	performance := cfg.EffectivePerformance()
@@ -230,19 +225,18 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 
 	// MCP transport — authenticated via Bearer token (MCP token).
 	if srv.userStore != nil && srv.registry != nil {
-		// Streamable HTTP transport (MCP spec 2025-06-18+)
+		// Streamable HTTP transport (MCP spec 2025-06-18+), stateless.
 		streamableServer := srv.setupMCPStreamableHTTP()
-		srv.streamableServer = streamableServer
 		router.Route("/mcp", func(r chi.Router) {
 			r.Use(apiLimiter.Middleware)
 			r.Use(srv.MCPTokenAuth)
-			// Bind the session to the authenticated user so the SDK rejects a
-			// request that presents someone else's Mcp-Session-Id.
+			// Publish the user as auth.TokenInfo for the SDK.
 			r.Use(mcpTokenInfoBridge)
-			// The streamable transport keeps a hanging GET open for
-			// server->client messages and can stream a POST response for
-			// minutes; the global WriteTimeout would tear both down. Same
-			// reason prepareSSE exists for the legacy /mcp-sse path.
+			// Give activity rows a stable identity without server sessions.
+			r.Use(mcpActivitySession)
+			// A POST response can stream for minutes; the global WriteTimeout
+			// would tear it down. Same reason prepareSSE exists for the legacy
+			// /mcp-sse path.
 			r.Handle("/*", prepareSSE(streamableServer))
 		})
 
@@ -373,10 +367,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.sseGate.Stop()
 	}
 
-	// Flush and stop the ingest queue before closing other resources
-	if s.ingestHandler != nil && s.ingestHandler.Queue != nil {
-		s.ingestHandler.Queue.Stop()
-	}
 	if s.ingestHandler != nil {
 		if err := s.ingestHandler.StopPostProcessor(ctx); err != nil {
 			return err

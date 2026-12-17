@@ -154,7 +154,7 @@ func runSeed() error {
 		return err
 	}
 
-	deps, logEngine, err := initApp(ctx)
+	deps, logEngine, err := initApp(ctx, true)
 	if err != nil {
 		return err
 	}

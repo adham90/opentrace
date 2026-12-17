@@ -81,10 +81,13 @@ const (
 	FlagRawBody uint64 = 1 << 62
 )
 
-// CompressBodies controls the representation of bodies in newly written WAL
-// records. Configure it before opening a writer. Both representations are
-// self-describing and readable by this version.
-var CompressBodies = true
+// EncodeOptions controls how AppendEntryWith represents a record.
+type EncodeOptions struct {
+	// CompressBody stores the body zstd-compressed. Off, it is stored raw and
+	// flagged FlagRawBody. Both representations are self-describing and
+	// readable by this version.
+	CompressBody bool
+}
 
 // Level enum values (1 byte in binary format).
 var levelToEnum = map[string]byte{
@@ -140,6 +143,11 @@ func MarshalEntry(e *chunk.Entry) []byte {
 // AppendEntry marshals e onto buf and returns the extended slice, so a batch can
 // be serialized into one buffer and written with a single syscall.
 func AppendEntry(buf []byte, e *chunk.Entry) []byte {
+	return AppendEntryWith(buf, e, EncodeOptions{CompressBody: true})
+}
+
+// AppendEntryWith is AppendEntry with an explicit body representation.
+func AppendEntryWith(buf []byte, e *chunk.Entry, opts EncodeOptions) []byte {
 	// Where this record starts, so the length prefix is patched in the right
 	// place when buf already holds earlier records.
 	recStart := len(buf)
@@ -215,7 +223,7 @@ func AppendEntry(buf []byte, e *chunk.Entry) []byte {
 	setInt(FlagQueueMs, e.QueueMs)
 	var body []byte
 	if len(e.Body) > 0 {
-		if CompressBodies {
+		if opts.CompressBody {
 			body = enc.Compress(e.Body)
 		} else {
 			body = e.Body

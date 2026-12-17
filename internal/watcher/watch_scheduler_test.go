@@ -320,7 +320,9 @@ func TestWatchScheduler_MultipleWatches(t *testing.T) {
 		t.Errorf("expected 0 alerts for watch 2 (svc-b log_count), got %d", len(alerts2))
 	}
 
-	// Notifier should have been called exactly once (for watch 1)
+	// Notifier should have been called exactly once (for watch 1). Delivery is
+	// dispatched off the tick, so wait for it before counting.
+	scheduler.notify.wait()
 	if notifier.getCalls() != 1 {
 		t.Errorf("notifier calls = %d, want 1", notifier.getCalls())
 	}

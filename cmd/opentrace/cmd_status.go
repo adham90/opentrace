@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -14,36 +15,39 @@ import (
 // runStatus implements `opentrace status` — a one-shot health check that prints
 // server status and exits. Exit code 0 = healthy, 1 = unhealthy/unreachable.
 func runStatus() error {
+	return statusCmd(os.Args[2:], os.Stdout, os.Stderr)
+}
+
+// statusCmd is runStatus with its arguments and output streams injected.
+func statusCmd(args []string, stdout, stderr io.Writer) error {
 	cfg, err := cliconfig.Load()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}
 
 	// Apply flag overrides
-	applyFlagOverrides(cfg)
+	applyFlagOverrides(cfg, args)
 
-	jsonOutput := hasFlag("--json")
+	jsonOutput := hasFlag(args, "--json")
 
 	client := apiclient.New(cfg.Endpoint, cfg.APIKey)
 	status, err := client.Status()
 	if err != nil {
 		if jsonOutput {
 			out, _ := json.Marshal(map[string]string{"error": err.Error()})
-			fmt.Fprintln(os.Stderr, string(out))
+			fmt.Fprintln(stderr, string(out))
 		} else {
-			fmt.Fprintf(os.Stderr, "error: cannot connect to %s: %v\n", cfg.Endpoint, err)
+			fmt.Fprintf(stderr, "error: cannot connect to %s: %v\n", cfg.Endpoint, err)
 		}
-		os.Exit(1)
+		return errReported
 	}
 
 	if jsonOutput {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		if err := enc.Encode(status); err != nil {
+		if err := writeJSON(stdout, status); err != nil {
 			return fmt.Errorf("encoding status: %w", err)
 		}
 	} else {
-		printStatusText(cfg.Endpoint, status)
+		printStatusText(stdout, cfg.Endpoint, status)
 	}
 
 	// The documented contract is "exit 0 = healthy, 1 = unhealthy/unreachable",
@@ -54,6 +58,18 @@ func runStatus() error {
 		return errUnhealthy
 	}
 	return nil
+}
+
+// errReported is returned by a CLI command that already wrote its own error
+// message (e.g. as JSON for --json); main exits non-zero without repeating it.
+var errReported = errors.New("error already reported")
+
+// writeJSON writes v as indented JSON, the shape every --json command emits
+// for a single document.
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 // errUnhealthy is returned by `opentrace status` when the server responded but
@@ -71,32 +87,32 @@ func statusHealthy(s *apiclient.StatusResponse) bool {
 	return true
 }
 
-func printStatusText(endpoint string, s *apiclient.StatusResponse) {
-	fmt.Printf("\nOpenTrace Status (%s)\n", endpoint)
-	fmt.Printf("  Version:     %s\n", s.Version)
-	fmt.Printf("  Uptime:      %s\n", formatUptime(s.UptimeSeconds))
+func printStatusText(w io.Writer, endpoint string, s *apiclient.StatusResponse) {
+	fmt.Fprintf(w, "\nOpenTrace Status (%s)\n", endpoint)
+	fmt.Fprintf(w, "  Version:     %s\n", s.Version)
+	fmt.Fprintf(w, "  Uptime:      %s\n", formatUptime(s.UptimeSeconds))
 
 	if s.Database != nil {
 		health := "healthy"
 		if !s.Database.Healthy {
 			health = "unhealthy"
 		}
-		fmt.Printf("  Database:    %s (%s)\n", health, formatBytes(s.Database.SizeBytes))
+		fmt.Fprintf(w, "  Database:    %s (%s)\n", health, formatBytes(s.Database.SizeBytes))
 	}
 
-	fmt.Println()
+	fmt.Fprintln(w)
 
 	if s.Logs != nil {
-		fmt.Printf("  Ingestion:   %s logs (last 1h)\n", formatNumber(s.Logs.LastHour))
-		fmt.Printf("  Errors:      %d (last 1h)", s.Logs.ErrorsLastHour)
+		fmt.Fprintf(w, "  Ingestion:   %s logs (last 1h)\n", formatNumber(s.Logs.LastHour))
+		fmt.Fprintf(w, "  Errors:      %d (last 1h)", s.Logs.ErrorsLastHour)
 		if s.ErrorGroups != nil && s.ErrorGroups.Unresolved > 0 {
-			fmt.Printf(", %d unresolved groups", s.ErrorGroups.Unresolved)
+			fmt.Fprintf(w, ", %d unresolved groups", s.ErrorGroups.Unresolved)
 		}
-		fmt.Println()
+		fmt.Fprintln(w)
 	}
 
 	if s.Servers != nil && s.Servers.Total > 0 {
-		fmt.Printf("  Servers:     %d online, %d offline\n", s.Servers.Online, s.Servers.Offline)
+		fmt.Fprintf(w, "  Servers:     %d online, %d offline\n", s.Servers.Online, s.Servers.Offline)
 	}
 
 	if len(s.Services) > 0 {
@@ -104,37 +120,37 @@ func printStatusText(endpoint string, s *apiclient.StatusResponse) {
 		for _, svc := range s.Services {
 			names = append(names, svc.Name)
 		}
-		fmt.Printf("  Services:    %d (%s)\n", len(s.Services), strings.Join(names, ", "))
+		fmt.Fprintf(w, "  Services:    %d (%s)\n", len(s.Services), strings.Join(names, ", "))
 	}
 
-	fmt.Println()
+	fmt.Fprintln(w)
 
 	if s.Watches != nil {
 		parts := []string{fmt.Sprintf("%d active", s.Watches.Active)}
 		if s.Watches.Triggered > 0 {
 			parts = append(parts, fmt.Sprintf("%d triggered", s.Watches.Triggered))
 		}
-		fmt.Printf("  Watches:     %s\n", strings.Join(parts, ", "))
+		fmt.Fprintf(w, "  Watches:     %s\n", strings.Join(parts, ", "))
 	}
 
 	if s.WatchAlerts != nil && s.WatchAlerts.Pending > 0 {
-		fmt.Printf("  Alerts:      %d pending\n", s.WatchAlerts.Pending)
+		fmt.Fprintf(w, "  Alerts:      %d pending\n", s.WatchAlerts.Pending)
 	}
 
 	if s.Connectors != nil && s.Connectors.Total > 0 {
-		fmt.Printf("  Connectors:  %d connected, %d errored\n", s.Connectors.Connected, s.Connectors.Error)
+		fmt.Fprintf(w, "  Connectors:  %d connected, %d errored\n", s.Connectors.Connected, s.Connectors.Error)
 	}
 
 	if s.HealthChecks != nil && s.HealthChecks.Total > 0 {
 		if s.HealthChecks.Down == 0 && s.HealthChecks.Degraded == 0 {
-			fmt.Printf("  Health:      %d checks, all up\n", s.HealthChecks.Total)
+			fmt.Fprintf(w, "  Health:      %d checks, all up\n", s.HealthChecks.Total)
 		} else {
-			fmt.Printf("  Health:      %d checks, %d down, %d degraded\n",
+			fmt.Fprintf(w, "  Health:      %d checks, %d down, %d degraded\n",
 				s.HealthChecks.Total, s.HealthChecks.Down, s.HealthChecks.Degraded)
 		}
 	}
 
-	fmt.Println()
+	fmt.Fprintln(w)
 }
 
 func formatUptime(seconds int64) string {
@@ -182,26 +198,26 @@ func formatNumber(n int) string {
 }
 
 // applyFlagOverrides applies --endpoint and --api-key flags to the config.
-func applyFlagOverrides(cfg *cliconfig.ProjectConfig) {
-	for i := 2; i < len(os.Args); i++ {
-		switch os.Args[i] {
+func applyFlagOverrides(cfg *cliconfig.ProjectConfig, args []string) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
 		case "--endpoint":
-			if i+1 < len(os.Args) {
-				cfg.Endpoint = os.Args[i+1]
+			if i+1 < len(args) {
+				cfg.Endpoint = args[i+1]
 				i++
 			}
 		case "--api-key":
-			if i+1 < len(os.Args) {
-				cfg.APIKey = os.Args[i+1]
+			if i+1 < len(args) {
+				cfg.APIKey = args[i+1]
 				i++
 			}
 		}
 	}
 }
 
-// hasFlag checks if a flag is present in os.Args.
-func hasFlag(flag string) bool {
-	for _, arg := range os.Args[2:] {
+// hasFlag checks if a flag is present in args.
+func hasFlag(args []string, flag string) bool {
+	for _, arg := range args {
 		if arg == flag {
 			return true
 		}
@@ -209,11 +225,11 @@ func hasFlag(flag string) bool {
 	return false
 }
 
-// flagValue returns the value of a flag, or empty string if not present.
-func flagValue(flag string) string {
-	for i := 2; i < len(os.Args); i++ {
-		if os.Args[i] == flag && i+1 < len(os.Args) {
-			return os.Args[i+1]
+// flagValue returns the value of a flag in args, or empty string if not present.
+func flagValue(args []string, flag string) string {
+	for i := 0; i < len(args); i++ {
+		if args[i] == flag && i+1 < len(args) {
+			return args[i+1]
 		}
 	}
 	return ""

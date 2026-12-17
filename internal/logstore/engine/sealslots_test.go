@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 )
 
 // TestManySealsInOneHourStillOpens covers a restart loop turning itself into a
@@ -28,7 +27,7 @@ func TestManySealsInOneHourStillOpens(t *testing.T) {
 	// Past the old bound, so this fails outright on the previous behaviour.
 	const seals = 30
 	for i := range seals {
-		s, err := NewStore(dir, nil, ingest.PIIConfig{})
+		s, err := NewStore(dir, DefaultOptions())
 		if err != nil {
 			t.Fatalf("open store on iteration %d (a restart at this point is fatal): %v", i, err)
 		}
@@ -49,7 +48,7 @@ func TestManySealsInOneHourStillOpens(t *testing.T) {
 
 	// The store must still open, and everything written across those seals must
 	// still be reachable.
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("store will not open after %d seals: %v", seals, err)
 	}

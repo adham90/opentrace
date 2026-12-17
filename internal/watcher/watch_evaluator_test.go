@@ -9,7 +9,6 @@ import (
 	dbstore "github.com/adham90/opentrace/internal/adapter/sqlite"
 	logadapter "github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
@@ -50,7 +49,7 @@ func setupWatchTestDB(t *testing.T) (store.WatchStore, store.LogStore) {
 
 	watchStore := dbstore.NewWatchStore(bunDB)
 
-	logEngine, err := engine.NewStore(t.TempDir(), nil, logsingest.PIIConfig{})
+	logEngine, err := engine.NewStore(t.TempDir(), engine.DefaultOptions())
 	if err != nil {
 		t.Fatalf("init log engine: %v", err)
 	}

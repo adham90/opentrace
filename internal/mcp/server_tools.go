@@ -117,7 +117,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 			Access:      "read",
 			ReadOnly:    false,
 			Destructive: true,
-			Params:      map[string]string{"type": "Filter by connector type", "id": "Connector ID for get/update/delete"},
 		})
 	gw.Register("connectors", connectorsHandler, connectorsEntry)
 	b.Add("connectors", connectorsEntry.Description, "Connectors", "read", "")
@@ -136,7 +135,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 			Access:      "read",
 			ReadOnly:    false,
 			Destructive: true,
-			Params:      map[string]string{"order_by": "Sort: calls, total_exec_time, mean_exec_time", "query": "SQL query (explain)", "pid": "PID to kill (kill_query)"},
 		})
 	b.Add("database", "Database introspection and management: queries, explain, tables, activity, locks, connections, indexes, schema, storage, kill_query, long_transactions", "Database Introspection", "read", "database connector")
 
@@ -156,7 +154,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Access:      "read",
 				ReadOnly:    true,
 				Idempotent:  true,
-				Params:      map[string]string{"query": "Full-text search query", "service": "Filter by service", "level": "debug/info/warn/error/fatal", "time_range": "15m/1h/6h/24h/7d", "trace_id": "Trace/correlation ID", "limit": "Max results (default 50)"},
 			})
 		b.Add("logs", "Unified log intelligence: search, context, attributes, stats, summary, performance, trace, compare", "Log Intelligence", "read", "")
 	}
@@ -176,7 +173,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Category:    "Errors",
 				Access:      "read",
 				ReadOnly:    false,
-				Params:      map[string]string{"fingerprint": "Error fingerprint", "service": "Filter by service", "status": "unresolved/resolved/ignored", "limit": "Max results"},
 			})
 		b.Add("errors", "Manage and investigate errors: list, detail, investigate, impact, user_errors, ranking, resolve, ignore, reopen, new", "Errors", "read", "")
 	}
@@ -194,7 +190,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Access:      "read",
 				ReadOnly:    false,
 				Destructive: true,
-				Params:      map[string]string{"url": "Health check URL (create)", "id": "Health check ID (delete/uptime)"},
 			})
 		gw.Register("healthchecks", hcHandler, hcEntry)
 		b.Add("healthchecks", hcEntry.Description, "Uptime", "read", "")
@@ -223,7 +218,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 			Access:      "read",
 			ReadOnly:    true,
 			Idempotent:  true,
-			Params:      map[string]string{"service": "Scope to service", "timeframe": "Window: 30m/2h/24h/7d"},
 		})
 	b.Add("overview", "System overview, triage, diagnosis, incident timeline, service investigation, and changes", "Overview", "read", "")
 
@@ -241,11 +235,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 			Access:      "read",
 			ReadOnly:    true,
 			Idempotent:  true,
-			Params: map[string]string{
-				"user_id":   "The user to look up",
-				"tenant_id": "The tenant/account to look up (timeline only)",
-				"since":     "Window: 30m/2h/24h/7d, or last_deploy",
-			},
 		})
 	gw.Register("users", usersHandler, usersEntry)
 	b.Add("users", "Per-user and per-tenant activity, errors, and error impact", "Users", "read", "")
@@ -265,7 +254,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Access:      "read",
 				ReadOnly:    false,
 				Destructive: true,
-				Params:      map[string]string{"name": "Watch name (create)", "id": "Watch ID", "service": "Filter by service"},
 			})
 		b.Add("watches", "Watch management: status, create, delete, alerts, dismiss, acknowledge, investigate", "Watches", "read", "")
 	}
@@ -297,7 +285,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Access:      "read",
 				ReadOnly:    true,
 				Idempotent:  true,
-				Params:      map[string]string{"service": "Filter by service", "files": "Array of file paths (risk)", "limit": "Max results (fragile)"},
 			})
 		b.Add("code", "Code risk intelligence: risk, fragile", "Code Intelligence", "read", "")
 	}
@@ -316,7 +303,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Access:      "read",
 				ReadOnly:    true,
 				Idempotent:  true,
-				Params:      map[string]string{"server_id": "Server UUID", "metric_name": "e.g. cpu.usage_percent", "start": "ISO 8601 start time", "end": "ISO 8601 end time"},
 			})
 		b.Add("servers", "Server infrastructure monitoring: list, query metrics, health snapshots", "Server Metrics", "read", "")
 	}
@@ -359,19 +345,6 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 				Access:     "read",
 				ReadOnly:   false,
 				Idempotent: false,
-				Params: map[string]string{
-					"log_id":          "Log entry ID (for per-request captures)",
-					"record_type":     "Record type (audit_trail)",
-					"record_id":       "Record ID (audit_trail)",
-					"actor_id":        "Actor ID (search_audit)",
-					"audit_action":    "Audit action filter (search_audit)",
-					"fingerprint":     "SQL fingerprint (search_sql)",
-					"table_name":      "Table name (search_sql)",
-					"min_duration_ms": "Minimum SQL duration in ms (search_sql)",
-					"last":            "Time window: 1h, 24h, 7d — bounds every cross-log search (email_captures, audit_trail, search_audit, search_sql)",
-					"limit":           "Max results (search_sql, default 50)",
-					"config":          "JSON config object (update_pii_config, update_retention)",
-				},
 			})
 		gw.Register("deep_capture", dcHandler, dcEntry)
 		b.Add("deep_capture", dcEntry.Description, "Deep Capture", "read", "")
@@ -414,7 +387,6 @@ func registerWriteTools(gw *Gateway, deps Deps, b *CatalogBuilder) {
 			Access:      "admin",
 			ReadOnly:    false,
 			Destructive: true,
-			Params:      map[string]string{"user_id": "User ID", "role": "admin/member", "entity_type": "query/endpoint/service/healthcheck/error", "summary": "Investigation summary (session_summary)"},
 		})
 	b.Add("admin", "Admin operations: settings, users, audit, notes, retention, activity, session_summary", "Admin", "admin", "")
 }

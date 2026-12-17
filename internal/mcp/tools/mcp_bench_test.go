@@ -12,7 +12,6 @@ import (
 	sqliteadapter "github.com/adham90/opentrace/internal/adapter/sqlite"
 	"github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	"github.com/adham90/opentrace/internal/logstore/ingest"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
@@ -35,7 +34,7 @@ func benchStores(tb testing.TB) store.Stores {
 	tb.Helper()
 	dir := tb.TempDir()
 
-	eng, err := engine.NewStore(filepath.Join(dir, "logs"), nil, ingest.PIIConfig{})
+	eng, err := engine.NewStore(filepath.Join(dir, "logs"), engine.DefaultOptions())
 	if err != nil {
 		tb.Fatalf("log engine: %v", err)
 	}

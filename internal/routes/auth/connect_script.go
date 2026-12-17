@@ -177,8 +177,8 @@ cat > .mcp.json << MCPEOF
 {
   "mcpServers": {
     "opentrace": {
-      "type": "sse",
-      "url": "${SERVER}/mcp-sse",
+      "type": "http",
+      "url": "${SERVER}/mcp",
       "headers": {
         "Authorization": "Bearer ${TOKEN}"
       }
@@ -188,6 +188,23 @@ cat > .mcp.json << MCPEOF
 MCPEOF
 
 echo "  ✓ .mcp.json created"
+
+# Let Claude Code call the read-only tool without asking each time. Only the
+# read tool is pre-approved; anything that changes state still prompts.
+if [ ! -f .claude/settings.local.json ]; then
+  mkdir -p .claude
+  cat > .claude/settings.local.json << SETTINGSEOF
+{
+  "permissions": {
+    "allow": ["mcp__opentrace__opentrace_read"]
+  }
+}
+SETTINGSEOF
+  echo "  ✓ read-only OpenTrace tool pre-approved in .claude/settings.local.json"
+else
+  echo "  To skip approval prompts for read-only lookups, add this to .claude/settings.local.json:"
+  echo '    "permissions": { "allow": ["mcp__opentrace__opentrace_read"] }'
+fi
 
 # Add to .gitignore
 if [ -d .git ]; then
@@ -203,6 +220,11 @@ fi
 
 echo ""
 echo "  Done. Open Claude Code in this project — OpenTrace is connected."
+echo "  Tell your agent when to use it — paste the snippet from %s into AGENTS.md or CLAUDE.md"
 echo ""
-`, serverURL, serverURL)
+`, serverURL, serverURL, agentDocsURL)
 }
+
+// agentDocsURL is the agent-instructions snippet the connect script points
+// users to after wiring up .mcp.json.
+const agentDocsURL = "https://github.com/adham90/opentrace/blob/main/docs/agents.md"

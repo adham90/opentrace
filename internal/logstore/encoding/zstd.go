@@ -61,6 +61,15 @@ func DecodeCeiling(count, perValueBytes int) int {
 	return minDecodeCeiling
 }
 
+// encoderWindowBytes caps the shared encoder's match window. Each of its
+// codecConcurrency block states keeps a history buffer sized from the window
+// for the life of the process: at the default 8MB window that was ~11MB per
+// state, ~110MB retained on a 10-core machine from the first seal on. Column
+// blocks gain almost nothing from matches further back than 1MB (a sealed
+// hour's columns grow by 0.15%), and frames stay standard zstd, readable by
+// every decoder.
+const encoderWindowBytes = 1 << 20
+
 // Shared zstd encoder — allocating these is expensive.
 var (
 	encoderOnce sync.Once
@@ -90,6 +99,8 @@ func zstdEncoder() *zstd.Encoder {
 		sharedEnc, err = zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
 			zstd.WithEncoderConcurrency(codecConcurrency()),
+			zstd.WithWindowSize(encoderWindowBytes),
+			zstd.WithLowerEncoderMem(true),
 		)
 		if err != nil {
 			panic("zstd encoder init: " + err.Error())

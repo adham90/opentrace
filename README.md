@@ -47,7 +47,7 @@ Agent:  Error rate on POST /api/checkout spiked from 0.1% to 4.2%
 Your App                                Your Server
 ┌──────────────────────┐               ┌──────────────────────────────────┐
 │                      │               │         OpenTrace Server          │
-│  SDK (Ruby / Node)   │── POST ──────>│                                  │
+│  SDK (Go/Ruby/Node)  │── POST ──────>│                                  │
 │  Thin, async, non-   │  /api/v2/logs │  Ingest Pipeline                 │
 │  blocking. Just      │  flat JSON    │    PII scrub → fingerprint →     │
 │  serialize & send.   │               │    expand in-request logs         │
@@ -103,6 +103,26 @@ Every entry captured by the SDK flows through the full pipeline — PII scrubbin
 
 ## Get Started
 
+Run **one OpenTrace server per project**, on its own small VM or container, and
+point every instance of your app at it. Ten web servers and three workers all
+send to the same place, each entry tagged with its host, so the agent sees one
+picture. Nothing runs next to your app except the SDK, which batches in memory
+and sends in the background.
+
+```mermaid
+flowchart LR
+  A1[web server 1 + SDK] --> OT
+  A2[web server 2 + SDK] --> OT
+  A3[worker + SDK] --> OT
+  OT[OpenTrace server] --> V[(persistent volume /data)]
+  Agent[Claude Code / Cursor] -->|MCP| OT
+```
+
+**Keep `/data` on a persistent volume** (Fly volume, Render disk, Hetzner or
+DigitalOcean Volume, EBS). Everything OpenTrace knows lives there; a volume
+outlives the VM, so you can destroy and recreate the server without losing a
+log. All the deploy options below set this up.
+
 ### 1. Deploy the server
 
 Pick one:
@@ -112,8 +132,14 @@ Pick one:
 
 ```bash
 ssh root@your-server
-curl -fsSL https://raw.githubusercontent.com/adham90/opentrace/main/scripts/install.sh | bash
+# Attach and mount a block volume first, then point the data at it:
+curl -fsSL https://raw.githubusercontent.com/adham90/opentrace/main/scripts/install.sh | OPENTRACE_DATA_DIR=/mnt/opentrace-data bash
 ```
+
+On Hetzner, `./deploy/deploy.sh --domain trace.example.com` does all of it: it
+creates the server **and a Hetzner Volume for the data**. Run it again with the
+same `--server-name` after deleting the server and the volume, data and API key
+come back.
 
 The installer:
 - Downloads the latest binary
@@ -155,6 +181,11 @@ docker compose -f docker-compose.prod.yml up -d
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/adham90/opentrace) |
 | **DigitalOcean** | [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/adham90/opentrace/tree/main) |
 
+Render and Fly mount a persistent disk at `/data` automatically. On Railway,
+add a Volume at `/data` in the service settings. **DigitalOcean App Platform
+has no persistent disk** — every redeploy starts empty, so use it only to try
+OpenTrace; for real use, run a Droplet with a Volume and the VPS installer.
+
 </details>
 
 ### 2. Connect your project
@@ -165,7 +196,12 @@ In your project directory, run the connect command the installer printed:
 curl -s https://your-server.com/connect | bash
 ```
 
-**No client install needed.** Just curl and bash. The script creates `.mcp.json` in your project — Claude Code reads this file and connects to OpenTrace automatically.
+**No client install needed.** Just curl and bash. The script creates `.mcp.json` in your project — Claude Code reads this file and connects to OpenTrace automatically — and pre-approves the read-only `opentrace_read` tool, so the agent can investigate production without asking you on every call. Anything that changes state (resolving an error, creating a watch) goes through the `opentrace` tool and still asks.
+
+Then tell your agent when to use it: paste the snippet from
+[`docs/agents.md`](docs/agents.md) into your `AGENTS.md` or `CLAUDE.md`. It
+also covers the `opentrace` CLI (`status`, `errors`, `logs`, each with
+`--json`) for agents that prefer shell commands to MCP tools.
 
 ### 3. Set up the SDK
 
@@ -177,8 +213,22 @@ The agent detects your framework, installs the SDK, configures it with the corre
 
 | SDK | Platform | Install |
 |---|---|---|
+| [opentrace (Go)](sdk/go) | Go | `go get github.com/adham90/opentrace/sdk/go` |
 | [opentrace](https://github.com/adham90/opentrace-ruby) | Ruby / Rails | `gem 'opentrace'` |
 | [@opentrace-sdk/node](https://github.com/adham90/opentrace_node) | Node.js | `npm install @opentrace-sdk/node` |
+
+In Go it is three lines in `main` — requests, panics, slog lines, SQL and
+outbound calls are then recorded and tied together by request:
+
+```go
+ot := opentrace.New(opentrace.Config{Service: "api"}) // reads OPENTRACE_URL, OPENTRACE_API_KEY
+defer ot.Close()
+slog.SetDefault(ot.Logger())
+http.ListenAndServe(":8080", ot.Middleware(mux))
+```
+
+See [sdk/go](sdk/go) for SQL (`opentrace.OpenDB`), outbound HTTP
+(`ot.Transport`) and background jobs (`ot.StartJob`).
 
 The SDK captures structured logs, request lifecycle data (SQL queries, external API calls, cache metrics, view rendering, email delivery), error traces with stack traces, and runtime metrics — all sent as flat JSON with async I/O. Your app never blocks.
 
@@ -283,7 +333,7 @@ Set `OPENTRACE_HEARTBEAT_URL` and the server pings it every minute. If the box d
 
 ## MCP Tools
 
-OpenTrace exposes 14 tools with 90+ actions via MCP. Each tool returns `suggested_tools` with pre-filled arguments so the agent knows what to call next.
+OpenTrace exposes its tools through two MCP tools with the same arguments: `opentrace_read`, which is read-only and safe to auto-approve, and `opentrace`, which can also change state (resolve errors, create watches, admin). Each result returns `suggested_tools` with pre-filled arguments so the agent knows what to call next.
 
 | Tool | Actions | What it does |
 |---|---|---|
@@ -300,6 +350,30 @@ OpenTrace exposes 14 tools with 90+ actions via MCP. Each tool returns `suggeste
 | **connectors** | list, get, create, test, update, delete | Manage database connectors (Postgres, MySQL, etc.) |
 | **setup** | status, detect, guide, verify | SDK setup assistant — detects framework, provides config with API key |
 | **admin** | update_retention, users, update_role, toggle_active, delete_user, audit | User management, retention, audit log (admin only) |
+
+A call names the tool and action, and passes the common filters — `since`, `service`, `environment`, `query`, `level`, `limit`, `fingerprint`, `user_id`, `trace_id` — as typed top-level arguments; anything else goes in `params`. `tool="describe" action="errors"` (or `"errors.resolve"`) lists every action's parameters with types and which are required. Results are compact by default; pass `detail="full"` for the verbose form.
+
+The HTTP endpoint (`/mcp`, Streamable HTTP) is stateless, so a server restart or deploy never drops a connected agent. The legacy `/mcp-sse` endpoint still works for older `.mcp.json` files.
+
+### Stdio: `opentrace mcp`
+
+For clients that only speak stdio, `opentrace mcp` runs in one of two modes:
+
+- **Proxy (recommended)** — with `OPENTRACE_URL` and `OPENTRACE_MCP_TOKEN` set, it relays stdio to the running server's `/mcp` endpoint. It never opens a data directory, so it works from any machine and never competes with the server for the store.
+
+  ```json
+  {
+    "mcpServers": {
+      "opentrace": {
+        "command": "opentrace",
+        "args": ["mcp"],
+        "env": { "OPENTRACE_URL": "https://your-server.com", "OPENTRACE_MCP_TOKEN": "<your MCP token>" }
+      }
+    }
+  }
+  ```
+
+- **Local** — without `OPENTRACE_URL`, it opens the data directory (`OPENTRACE_DATA_DIR`) itself and serves the tools in-process; `OPENTRACE_MCP_TOKEN` then picks the user and role. Use this only on the machine that holds the data.
 
 ---
 
@@ -326,7 +400,10 @@ Server-side environment variables (`.env` file):
 | Variable | Default | Description |
 |---|---|---|
 | `OPENTRACE_LISTEN_ADDR` | `127.0.0.1:8080` | HTTP listen address |
-| `OPENTRACE_DATA_DIR` | `~/.opentrace` | Data directory (SQLite + log segments) |
+| `OPENTRACE_DATA_DIR` | `~/.opentrace` | Data directory (SQLite + log segments). Put it on a persistent volume. |
+| `OPENTRACE_MEMORY_MB` | 75% of the container limit, else `256` | Memory budget. Every cache, concurrency limit and the Go memory limit are derived from it — the one knob to turn on a bigger box |
+| `OPENTRACE_WAL_SYNC` | `always` | Log WAL durability. `always` fsyncs before every ingest request returns. A duration such as `1s` returns as soon as the bytes are written and fsyncs at most once per interval: a power failure or kernel crash can lose up to that window of acknowledged logs (a process crash cannot). Seal and shutdown always fsync. Max `1m` |
+| `OPENTRACE_LIVE_SEAL_INTERVAL` | `10m` | How often the current hour's logs are written out as indexed chunks (sooner once enough rows wait), so recent-data queries stop scanning the WAL. `off` indexes only at the hourly seal |
 | `OPENTRACE_API_KEY` | _(auto-generated)_ | Bearer token for SDK log ingestion |
 | `OPENTRACE_MAX_QUERY_ROWS` | `500` | Max rows returned from SQL queries |
 | `OPENTRACE_STATEMENT_TIMEOUT_MS` | `5000` | SQL query timeout in milliseconds |
@@ -338,19 +415,66 @@ Server-side environment variables (`.env` file):
 | `OPENTRACE_ONCALL_GITHUB_REPO` | _(empty)_ | `owner/name` — file each diagnosis as a deduped GitHub issue |
 | `OPENTRACE_CATCHUP_PUSH_INTERVAL` | `24h` | Push the catch-up brief to Telegram/Slack on this cadence; `off` disables |
 | `OPENTRACE_CRITICAL_PATHS` | _(empty)_ | Comma-separated money-path patterns (`/checkout,billing`) — matches sort first |
+| `OPENTRACE_BACKUP_URL` | _(empty — backups off)_ | `s3://bucket/prefix` — turns on continuous off-box backups (see [Backups](#backups)) |
+| `OPENTRACE_BACKUP_ENDPOINT` | AWS S3 | S3-compatible endpoint, e.g. `https://<account>.r2.cloudflarestorage.com` |
+| `OPENTRACE_BACKUP_REGION` | `us-east-1` | Bucket region (`auto` for R2) |
+| `OPENTRACE_BACKUP_ACCESS_KEY_ID` / `OPENTRACE_BACKUP_SECRET_ACCESS_KEY` | _(empty)_ | Credentials for the bucket |
+| `OPENTRACE_BACKUP_INTERVAL` | `6h` | How often the SQLite database is snapshotted (min `5m`) |
+| `OPENTRACE_BACKUP_KEEP_SNAPSHOTS` | `28` | Database snapshots kept in the bucket |
 
 See [`.env.example`](.env.example) for all options.
 
 Alert delivery to Slack and Telegram is configured at runtime, not via environment variables — see [`docs/notifications.md`](docs/notifications.md).
+
+### Backups
+
+A persistent volume survives the VM, not the volume. Set `OPENTRACE_BACKUP_URL`
+and OpenTrace keeps a copy of everything in any S3-compatible bucket — AWS S3,
+Cloudflare R2, Backblaze B2, Hetzner Object Storage, MinIO:
+
+```bash
+OPENTRACE_BACKUP_URL=s3://my-bucket/opentrace
+OPENTRACE_BACKUP_ENDPOINT=https://<account>.r2.cloudflarestorage.com   # omit for AWS S3
+OPENTRACE_BACKUP_REGION=auto                                          # R2; your region elsewhere
+OPENTRACE_BACKUP_ACCESS_KEY_ID=...
+OPENTRACE_BACKUP_SECRET_ACCESS_KEY=...
+```
+
+- **Logs** — each hourly segment is uploaded once, right after it is sealed
+  (segments never change afterwards). The bucket follows your log retention:
+  segments older than it are deleted there too.
+- **Database** — a consistent SQLite snapshot (`VACUUM INTO`, gzip'd) every
+  `OPENTRACE_BACKUP_INTERVAL` and again on graceful shutdown; the newest
+  `OPENTRACE_BACKUP_KEEP_SNAPSHOTS` are kept.
+- **What can be lost** — logs from the current, not-yet-sealed hour, and
+  database changes since the last snapshot, if the volume dies without a clean
+  shutdown.
+
+The shutdown upload is bounded by `OPENTRACE_BACKUP_SHUTDOWN_TIMEOUT` (`60s`).
+Give the process that long to stop: `docker-compose.prod.yml` sets
+`stop_grace_period`, systemd waits 90s by default, and on Fly set
+`kill_timeout` (it defaults to 5s).
+
+To rebuild a server from the bucket, stop OpenTrace, set the same
+`OPENTRACE_BACKUP_*` variables and run:
+
+```bash
+opentrace restore --from-remote                     # newest database snapshot
+opentrace restore --from-remote --snapshot opentrace-20261217T060000Z.db.gz
+```
+
+It downloads every log segment missing locally and restores the database
+(keeping a safety copy of any existing one). `opentrace backup` still writes a
+local SQLite-only copy for ad-hoc use.
 
 ---
 
 ## How It's Built
 
 - **Go** — single binary, no runtime dependencies, cross-compiled for Linux and macOS
-- **Custom columnar storage** — 45-column format with 6 encoding types (dictionary, sparse, delta, bitpack, varint, zstd). Binary WAL for writes, hourly seal into compressed chunks, custom inverted index for FTS.
+- **Custom columnar storage** — 45-column format with 6 encoding types (dictionary, sparse, delta, bitpack, varint, zstd). Binary WAL for writes, sealed progressively (every 10 minutes by default, sooner under load) into compressed chunks with per-chunk skip metadata, custom inverted index for FTS.
 - **SQLite** — for platform data (users, watches, error groups, health checks). Not used for log storage.
-- **MCP** — native Model Context Protocol with Streamable HTTP and SSE transports
+- **MCP** — native Model Context Protocol: stateless Streamable HTTP, legacy SSE, and a stdio proxy (`opentrace mcp`)
 - **Pure Go** — no CGO, no system dependencies, `go build` and ship
 
 ---

@@ -29,6 +29,13 @@ func (b *Builder) Add(rowIdx uint32, message string) {
 	}
 }
 
+// Terms calls fn for every distinct term added so far, in no order.
+func (b *Builder) Terms(fn func(term string)) {
+	for t := range b.terms {
+		fn(t)
+	}
+}
+
 // TermCount returns the number of unique terms.
 func (b *Builder) TermCount() int {
 	return len(b.terms)

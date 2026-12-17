@@ -117,11 +117,9 @@ func TestColumnCacheHonoursBudget(t *testing.T) {
 // TestColumnCacheDisabled checks that a zero budget turns the cache off cleanly
 // rather than panicking — the escape hatch for a memory-constrained deployment.
 func TestColumnCacheDisabled(t *testing.T) {
-	prev := ColumnCacheBytes
-	ColumnCacheBytes = 0
-	t.Cleanup(func() { ColumnCacheBytes = prev })
-
-	s, base := benchStore(t, 200, 20)
+	opts := DefaultOptions()
+	opts.ColumnCacheBytes = 0
+	s, base := benchStoreOpts(t, 200, 20, opts)
 	if s.columns != nil {
 		t.Fatal("cache should be nil when the budget is zero")
 	}
@@ -172,11 +170,9 @@ func TestColumnCacheConcurrentReads(t *testing.T) {
 // TestWALCacheDisabled checks the escape hatch: with the cap at zero nothing is
 // retained for the live hour, and queries still answer correctly by re-parsing.
 func TestWALCacheDisabled(t *testing.T) {
-	prev := WALCacheMaxEntries
-	WALCacheMaxEntries = 0
-	t.Cleanup(func() { WALCacheMaxEntries = prev })
-
-	s, base := benchStore(t, 100, 50)
+	opts := DefaultOptions()
+	opts.WALCacheMaxEntries = 0
+	s, base := benchStoreOpts(t, 100, 50, opts)
 	start, end := benchRange(base)
 
 	res, err := s.Search(SearchParams{Start: &start, End: &end, Limit: 200})

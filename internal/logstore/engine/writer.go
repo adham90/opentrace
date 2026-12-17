@@ -73,16 +73,35 @@ type WALWriter struct {
 	now func() time.Time
 
 	ring *RingBuffer
+
+	// encode selects the record representation (raw or compressed bodies).
+	encode wal.EncodeOptions
+
+	// syncInterval, when positive, moves the fsync off the append path: Append
+	// returns once its bytes are written, and a background flusher fsyncs at
+	// most once per interval. Rotation and Close still fsync before handing
+	// the file off. Zero fsyncs every append (group commit).
+	syncInterval time.Duration
+	flushStop    chan struct{}
+	flushDone    chan struct{}
 }
 
-// NewWALWriter creates a new WAL writer.
+// NewWALWriter creates a new WAL writer with default options.
 // dataDir is the base directory (e.g., "data/logs").
 // It opens or creates the WAL file for the current hour.
 func NewWALWriter(dataDir string, ring *RingBuffer) (*WALWriter, error) {
+	return newWALWriter(dataDir, ring, DefaultOptions())
+}
+
+// newWALWriter is NewWALWriter configured from a Store's options.
+func newWALWriter(dataDir string, ring *RingBuffer, opts Options) (*WALWriter, error) {
 	w := &WALWriter{
 		dataDir: dataDir,
 		ring:    ring,
 		now:     func() time.Time { return time.Now().UTC() },
+		encode:  wal.EncodeOptions{CompressBody: opts.CompressWALBodies},
+
+		syncInterval: opts.WALSyncInterval,
 	}
 	segHour, err := freeSegmentHour(dataDir, SegmentHourFromTime(w.now()))
 	if err != nil {
@@ -92,8 +111,41 @@ func NewWALWriter(dataDir string, ring *RingBuffer) (*WALWriter, error) {
 	if err := w.ensureWAL(segHour); err != nil {
 		return nil, err
 	}
-
+	w.startFlusher()
 	return w, nil
+}
+
+// startFlusher runs the interval fsync when syncInterval is set.
+func (w *WALWriter) startFlusher() {
+	if w.syncInterval <= 0 {
+		return
+	}
+	w.flushStop = make(chan struct{})
+	w.flushDone = make(chan struct{})
+	go func() {
+		defer close(w.flushDone)
+		ticker := time.NewTicker(w.syncInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-w.flushStop:
+				return
+			case <-ticker.C:
+				w.flushTail()
+			}
+		}
+	}()
+}
+
+// flushTail fsyncs whatever has been written since the last sync. It holds mu
+// so the file cannot be rotated or closed under the fsync; appends wait for
+// one fsync per interval, instead of one per request.
+func (w *WALWriter) flushTail() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.walFile != nil {
+		w.flushBeforeHandoff()
+	}
 }
 
 // maxSealedHourProbe bounds the search for a writable segment hour. Each step
@@ -180,7 +232,7 @@ func (w *WALWriter) Append(entries []chunk.Entry) ([]chunk.Entry, error) {
 	w.batchBuf = w.batchBuf[:0]
 	for i := range entries {
 		start := len(w.batchBuf)
-		w.batchBuf = wal.AppendEntry(w.batchBuf, &entries[i])
+		w.batchBuf = wal.AppendEntryWith(w.batchBuf, &entries[i], w.encode)
 		normalizeForRing(&entries[i], w.batchBuf[start:])
 	}
 	written, err := w.walFile.Write(w.batchBuf)
@@ -212,6 +264,10 @@ func (w *WALWriter) Append(entries []chunk.Entry) ([]chunk.Entry, error) {
 	// writers or cores were available.
 	w.mu.Unlock()
 
+	if w.syncInterval > 0 {
+		// Interval mode: durable within syncInterval, by the flusher.
+		return entries, nil
+	}
 	if err := w.syncThrough(durableAt); err != nil {
 		return nil, err
 	}
@@ -269,6 +325,22 @@ func (w *WALWriter) ValidBytes() int64 {
 	return atomic.LoadInt64(&w.validBytes)
 }
 
+// current returns the segment hour and WAL path appends go to, read together.
+func (w *WALWriter) current() (hour int64, path string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.segmentHour, w.walPath(w.segmentHour)
+}
+
+// snapshot returns the current hour, its WAL path, the bytes of complete
+// records written to it and how many entries they hold, read together so the
+// byte length and the entry count describe the same prefix of the file.
+func (w *WALWriter) snapshot() (hour int64, path string, size int64, count int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.segmentHour, w.walPath(w.segmentHour), w.fileSize, int(atomic.LoadInt64(&w.entryCount))
+}
+
 // WALPath returns the path to the current active WAL file.
 func (w *WALWriter) WALPath() string {
 	w.mu.Lock()
@@ -319,8 +391,13 @@ func (w *WALWriter) Rotate() (sealingPath string, sealHour int64, entryCount int
 	return sealingPath, sealHour, entryCount, nil
 }
 
-// Close closes the WAL file.
+// Close stops the interval flusher, fsyncs and closes the WAL file.
 func (w *WALWriter) Close() error {
+	if w.flushStop != nil {
+		close(w.flushStop)
+		<-w.flushDone
+		w.flushStop = nil
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.walFile != nil {

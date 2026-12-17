@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	dbstore "github.com/adham90/opentrace/internal/adapter/sqlite"
 	"github.com/adham90/opentrace/internal/api"
 	"github.com/adham90/opentrace/internal/backup"
+	"github.com/adham90/opentrace/internal/backup/remote"
 	"github.com/adham90/opentrace/internal/config"
 	"github.com/adham90/opentrace/internal/connector"
 	"github.com/adham90/opentrace/internal/cryptoutil"
@@ -34,8 +36,8 @@ import (
 	logadapter "github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
 	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
-	logwal "github.com/adham90/opentrace/internal/logstore/wal"
 	mcpserver "github.com/adham90/opentrace/internal/mcp"
+	"github.com/adham90/opentrace/internal/mcpproxy"
 	"github.com/adham90/opentrace/internal/notify"
 	"github.com/adham90/opentrace/internal/oncall"
 	"github.com/adham90/opentrace/internal/safe"
@@ -55,7 +57,7 @@ const (
 
 func main() {
 	err, code := dispatch(os.Args[1:])
-	if err != nil {
+	if err != nil && !errors.Is(err, errReported) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 	}
 	if code != 0 {
@@ -88,6 +90,8 @@ func dispatch(args []string) (error, int) {
 		return withFailure(runStatus())
 	case "logs":
 		return withFailure(runLogs())
+	case "errors":
+		return withFailure(runErrors())
 	case "version", "--version", "-v":
 		fmt.Println("opentrace " + version.Full())
 		return nil, 0
@@ -120,14 +124,16 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  (none)    Start the server")
 	fmt.Fprintln(w, "  init      Initialize database (first-time setup)")
 	fmt.Fprintln(w, "  serve     Start the server (same as no command)")
-	fmt.Fprintln(w, "  mcp       Start the MCP stdio server")
+	fmt.Fprintln(w, "  mcp       Start the MCP stdio server (proxies to OPENTRACE_URL when set)")
 	fmt.Fprintln(w, "  seed      Initialize sample data")
 	fmt.Fprintln(w, "  backup    Create a database backup")
-	fmt.Fprintln(w, "  restore   Restore database from a backup")
+	fmt.Fprintln(w, "  restore   Restore database (or the whole data dir) from a backup")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "CLI commands (connect to a running server):")
 	fmt.Fprintln(w, "  status    Show server health and summary stats")
 	fmt.Fprintln(w, "  logs      Stream live log tail")
+	fmt.Fprintln(w, "  errors    Show the top unresolved errors")
+	fmt.Fprintln(w, "  (add --json to status, logs or errors for machine-readable output)")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  version   Print version information")
 	fmt.Fprintln(w)
@@ -138,24 +144,31 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Restore options:")
 	fmt.Fprintln(w, "  opentrace restore --from <backup-file>")
-	fmt.Fprintln(w, "    -f, --from     Backup file to restore from (required)")
+	fmt.Fprintln(w, "    -f, --from     Backup file to restore from")
+	fmt.Fprintln(w, "  opentrace restore --from-remote [--snapshot <name>]")
+	fmt.Fprintln(w, "    --from-remote  Rebuild the data dir from OPENTRACE_BACKUP_URL (stop the server first)")
+	fmt.Fprintln(w, "    --snapshot     Database snapshot to restore (default: newest)")
 }
 
 // initApp performs shared initialization: config, SQLite database,
-// migrations, stores, and connector registry.
-func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
+// migrations, stores, and connector registry. owner is true for a process that
+// owns the log store as its writer (`serve`, `seed`); a reader sharing the
+// data dir with a running server must not run the owner's background sealing.
+func initApp(ctx context.Context, owner bool) (*server.Deps, *engine.Store, error) {
 	config.LoadEnvFile(".env")
 
 	cfg, err := config.Load()
 	if err != nil {
 		return nil, nil, fmt.Errorf("loading config: %w", err)
 	}
-	applyPerformanceConfig(cfg.Performance)
+	logOpts := applyPerformanceConfig(cfg.Performance)
+	logOpts.Reader = !owner
 
 	// Ensure data directory exists
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("creating data directory: %w", err)
 	}
+	slog.Info("data directory", "path", cfg.DataDir)
 
 	// Open SQLite database
 	bunDB, err := dbstore.OpenSQLiteWithOptions(cfg.DatabasePath(), dbstore.SQLiteOptions{
@@ -183,11 +196,11 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 	// hour don't re-read it. It is dropped when the hour seals; this caps how
 	// much it may hold until then.
 	if n, err := strconv.Atoi(os.Getenv("OPENTRACE_WAL_CACHE_ENTRIES")); err == nil && n >= 0 {
-		engine.WALCacheMaxEntries = n
+		logOpts.WALCacheMaxEntries = n
 		slog.Info("log store WAL cache configured", "max_entries", n)
 	}
 	logDataDir := filepath.Join(cfg.DataDir, "logs")
-	logEngine, err := engine.NewStore(logDataDir, nil, logsingest.DefaultPIIConfig())
+	logEngine, err := engine.NewStore(logDataDir, logOpts)
 	if err != nil {
 		bunDB.Close()
 		return nil, nil, fmt.Errorf("init log store: %w", err)
@@ -210,23 +223,19 @@ func initApp(ctx context.Context) (*server.Deps, *engine.Store, error) {
 	}, logEngine, nil
 }
 
-func applyPerformanceConfig(perf config.PerformanceConfig) {
+// applyPerformanceConfig applies the process-wide runtime limits of a resource
+// profile and returns the log store options derived from it.
+func applyPerformanceConfig(perf config.PerformanceConfig) engine.Options {
 	if perf.GOMAXPROCS > 0 {
 		runtime.GOMAXPROCS(perf.GOMAXPROCS)
 	}
 	if perf.MemoryLimitMB > 0 {
 		debug.SetMemoryLimit(int64(perf.MemoryLimitMB) << 20)
 	}
-	engine.ColumnCacheBytes = int64(perf.ColumnCacheMB) << 20
-	engine.WALCacheBytes = int64(perf.WALCacheMB) << 20
-	engine.IndexCacheBytes = int64(perf.IndexCacheMB) << 20
-	engine.SearchConcurrency = perf.SearchConcurrency
-	engine.MaxConcurrentQueries = perf.MaxConcurrentQueries
-	engine.SealChunkEntries = perf.SealChunkEntries
-	engine.MaxScanRows = perf.MaxScanRows
-	logwal.CompressBodies = perf.WALCompressBody
+	opts := logStoreOptions(perf)
 	slog.Info("runtime resource profile configured",
 		"profile", perf.Profile,
+		"memory_mb", perf.MemoryMB,
 		"gomaxprocs", runtime.GOMAXPROCS(0),
 		"memory_limit_mb", perf.MemoryLimitMB,
 		"column_cache_mb", perf.ColumnCacheMB,
@@ -235,7 +244,28 @@ func applyPerformanceConfig(perf config.PerformanceConfig) {
 		"search_concurrency", perf.SearchConcurrency,
 		"max_concurrent_queries", perf.MaxConcurrentQueries,
 		"seal_chunk_entries", perf.SealChunkEntries,
+		"wal_sync_interval", perf.WALSyncInterval,
+		"live_seal_interval", perf.LiveSealInterval,
 	)
+	return opts
+}
+
+// logStoreOptions maps a resource profile onto the log store's options.
+func logStoreOptions(perf config.PerformanceConfig) engine.Options {
+	opts := engine.DefaultOptions()
+	opts.PII = logsingest.DefaultPIIConfig()
+	opts.ColumnCacheBytes = int64(perf.ColumnCacheMB) << 20
+	opts.WALCacheBytes = int64(perf.WALCacheMB) << 20
+	opts.IndexCacheBytes = int64(perf.IndexCacheMB) << 20
+	opts.SearchConcurrency = perf.SearchConcurrency
+	opts.MaxConcurrentQueries = perf.MaxConcurrentQueries
+	opts.SealChunkEntries = perf.SealChunkEntries
+	opts.MaxScanRows = perf.MaxScanRows
+	opts.CompressWALBodies = perf.WALCompressBody
+	opts.WALSyncInterval = perf.WALSyncInterval
+	opts.LiveSealInterval = perf.LiveSealInterval
+	opts.LiveSealEntries = perf.LiveSealEntries
+	return opts
 }
 
 // teardownApp shuts an initApp-built process down in dependency order:
@@ -271,7 +301,12 @@ func runMCP() error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	ctx := context.Background()
-	deps, logEngine, err := initApp(ctx)
+	config.LoadEnvFile(".env")
+	if serverURL := os.Getenv("OPENTRACE_URL"); serverURL != "" {
+		return runMCPProxy(ctx, serverURL)
+	}
+
+	deps, logEngine, err := initApp(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -298,6 +333,19 @@ func runMCP() error {
 		Stores:       deps.Stores,
 		WatchMetrics: watchMetrics,
 	})
+}
+
+// runMCPProxy serves MCP on stdio by relaying every message to a running
+// server's /mcp endpoint. It never opens the data directory, so it is safe to
+// run next to (or far from) the server that owns it.
+func runMCPProxy(ctx context.Context, serverURL string) error {
+	token := os.Getenv("OPENTRACE_MCP_TOKEN")
+	if token == "" {
+		return fmt.Errorf("OPENTRACE_URL is set, so opentrace mcp proxies to that server and needs OPENTRACE_MCP_TOKEN (your personal MCP token); unset OPENTRACE_URL to read a local data directory instead")
+	}
+	endpoint := mcpproxy.EndpointFor(serverURL)
+	slog.Info("mcp: proxying stdio to the OpenTrace server", "endpoint", endpoint)
+	return mcpproxy.Run(ctx, mcpproxy.Config{Endpoint: endpoint, Token: token}, os.Stdin, os.Stdout)
 }
 
 // ensureAPIKey guarantees `serve` does not silently accept unauthenticated
@@ -351,8 +399,9 @@ func ensureAPIKey(ctx context.Context, deps *server.Deps) error {
 //  3. MCP tool catalog — build once for the /tools introspection page.
 //  4. Health checks    — scheduler created early so the HTTP server can read
 //     reliability data.
-//  5. Job queue        — persistent, restart-safe background processing
-//     (worker + scheduler with recurring cleanup/aggregation).
+//  5. Background work  — housekeeping (cleanup, retention, aggregation) on
+//     in-process timers, plus the persistent job queue for work that must
+//     survive a restart (post-deploy check-ins, the catch-up brief).
 //  6. HTTP server      — api.NewServerWithDeps wires routes + modules,
 //     then http.Server starts in a goroutine.
 //  7. Signal handler   — blocks on SIGINT/SIGTERM, then shuts down all
@@ -363,14 +412,21 @@ func run() error {
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	defer cancelCtx()
 
-	deps, logEngine, err := initApp(ctx)
+	deps, logEngine, err := initApp(ctx, true)
 	if err != nil {
 		return err
 	}
 	// Teardown order (connectors → seal WAL → close engine → close DB) lives in
 	// teardownApp; it runs after gracefulShutdown has drained HTTP and stopped
 	// the background workers, so nothing is still writing when the WAL is sealed.
-	defer teardownApp(deps, logEngine, true)
+	// The off-box backup's final pass runs last, so it ships the segment that
+	// final seal produced.
+	var offsite *remote.Backupper
+	var offsiteTimeout time.Duration
+	defer func() {
+		teardownApp(deps, logEngine, true)
+		offsite.Shutdown(offsiteTimeout)
+	}()
 
 	// Never silently run with ingest/CLI endpoints wide open.
 	if err := ensureAPIKey(ctx, deps); err != nil {
@@ -378,6 +434,20 @@ func run() error {
 	}
 
 	startHourlySeal(ctx, logEngine)
+
+	// Every watch writer in this process (MCP tool, auto-watcher, scheduler,
+	// session manager) goes through the cache, so the stream evaluator can
+	// match each ingest batch against memory instead of querying SQLite.
+	watchCache := watcher.NewActiveWatchCache(deps.WatchStore)
+	if err := watchCache.Refresh(ctx); err != nil {
+		slog.Warn("loading active watches failed; retrying in the background", "error", err)
+	}
+	deps.WatchStore = watchCache
+
+	offsite, offsiteTimeout, err = startRemoteBackup(ctx, deps)
+	if err != nil {
+		return err
+	}
 
 	// Agent-first watch components
 	watchMetrics := watcher.NewWatchMetrics(deps.LogStore)
@@ -493,6 +563,12 @@ func run() error {
 	// Start health check scheduler (created above for injection into web server)
 	hcSched.Start(ctx)
 
+	housekeeping := jobs.NewPeriodic()
+	for _, task := range housekeepingTasks(deps) {
+		housekeeping.Add(task)
+	}
+	housekeeping.Start(ctx)
+
 	jobWorker, jobScheduler := startJobQueue(ctx, deps, jobQueue, autoWatcher, chatSenders)
 
 	fatal := make(chan error, 1)
@@ -527,7 +603,7 @@ func run() error {
 		// off the ingest path, and an alert that fired but was never delivered
 		// is the worst outcome for an alerting system. Workers stop after the
 		// HTTP and unix drains, so the final batch's evaluation still lands.
-		Workers: []backgroundStopper{watchSched, watchStream, hcSched, jobWorker, jobScheduler},
+		Workers: []backgroundStopper{watchSched, watchStream, hcSched, housekeeping, jobWorker, jobScheduler},
 	})
 
 	// Non-nil only when the listener failed, so the process still exits
@@ -535,30 +611,20 @@ func run() error {
 	return listenErr
 }
 
-// startJobQueue registers the background job handlers and recurring schedules,
-// reclaims jobs orphaned by a previous crash, and starts the worker and
-// scheduler. Returns both so shutdown can stop them.
+// startJobQueue registers the persistent job handlers and schedules, reclaims
+// jobs orphaned by a previous crash, and starts the worker and scheduler.
+// Returns both so shutdown can stop them.
+//
+// Only work that must survive a restart lives here: post-deploy check-ins are
+// scheduled hours ahead, and the catch-up brief reads its own last completion
+// from the jobs table so a restart does not resend it.
 func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue, autoWatcher *watcher.AutoWatcher, senders []messageSender) (*jobs.Worker, *jobs.Scheduler) {
 	jobWorker := jobs.NewWorker(jobQueue)
 	jobScheduler := jobs.NewScheduler(jobQueue)
-	registerBackgroundJobs(jobWorker, deps)
 
-	// Job-queue retention: prune old completed/dead jobs and VACUUM to reclaim
-	// disk. Queue.Prune previously had no caller (jobs table grew unbounded) and
-	// the VACUUM path was dead code. VACUUM locks the DB, so this runs on a slow
-	// recurring schedule via the worker — never per-request.
-	jobWorker.Register("retention:jobs", func(ctx context.Context, _ json.RawMessage) error {
-		_, err := jobs.RunJobRetention(ctx, deps.DB, jobRetentionWindow)
-		return err
-	})
-
-	// Register recurring schedules
-	jobScheduler.Add(jobs.Schedule{Name: "session-cleanup", JobType: "cleanup:sessions", Interval: 15 * time.Minute})
-	jobScheduler.Add(jobs.Schedule{Name: "stale-servers", JobType: "cleanup:stale_servers", Interval: 60 * time.Second})
-	jobScheduler.Add(jobs.Schedule{Name: "stale-traces", JobType: "cleanup:stale_traces", Interval: 60 * time.Second})
-	jobScheduler.Add(jobs.Schedule{Name: "data-retention", JobType: "retention:prune", Interval: 1 * time.Hour})
-	jobScheduler.Add(jobs.Schedule{Name: "jobs-retention", JobType: "retention:jobs", Interval: 6 * time.Hour})
-	jobScheduler.Add(jobs.Schedule{Name: "aggregation", JobType: "aggregate:all", Interval: 5 * time.Minute})
+	for _, jobType := range retiredJobTypes {
+		jobWorker.Register(jobType, func(context.Context, json.RawMessage) error { return nil })
+	}
 
 	// Post-deploy check-ins. Always registered: the enqueue side is what
 	// decides whether any exist, and an unregistered type would strand them.
@@ -569,15 +635,6 @@ func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue,
 	if interval := catchupPushInterval(); interval > 0 {
 		jobWorker.Register(catchupPushJob, catchupPushHandler(deps, senders, interval))
 		jobScheduler.Add(jobs.Schedule{Name: "catchup-push", JobType: catchupPushJob, Interval: interval})
-	}
-
-	// Dead man's switch. Only registered when configured, so an unset URL costs
-	// nothing rather than enqueueing a job that always fails.
-	if url := os.Getenv(heartbeatURLEnv); url != "" {
-		jobWorker.Register("heartbeat:ping", func(ctx context.Context, _ json.RawMessage) error {
-			return jobs.PingHeartbeat(ctx, url)
-		})
-		jobScheduler.Add(jobs.Schedule{Name: "heartbeat", JobType: "heartbeat:ping", Interval: jobs.HeartbeatInterval})
 	}
 
 	// Reclaim jobs left 'running' by a previous crash before the worker starts.
@@ -656,7 +713,7 @@ type shutdownParams struct {
 //
 //  1. stop accepting new work (Unix listener),
 //  2. drain in-flight HTTP handlers, then flush the API server's queues
-//     (srv.Shutdown flushes the async ingest queue into the log engine),
+//     (srv.Shutdown drains the ingest post-processing pool),
 //  3. drain in-flight Unix-socket ingests,
 //  4. stop background workers.
 //
@@ -899,6 +956,8 @@ func runRestore() error {
 
 	// Parse args
 	srcPath := ""
+	fromRemote := false
+	snapshot := ""
 	for i := 2; i < len(os.Args); i++ {
 		switch os.Args[i] {
 		case "--from", "-f":
@@ -906,11 +965,21 @@ func runRestore() error {
 				srcPath = os.Args[i+1]
 				i++
 			}
+		case "--from-remote":
+			fromRemote = true
+		case "--snapshot":
+			if i+1 < len(os.Args) {
+				snapshot = os.Args[i+1]
+				i++
+			}
 		}
 	}
 
+	if fromRemote {
+		return runRemoteRestore(cfg, snapshot)
+	}
 	if srcPath == "" {
-		return fmt.Errorf("usage: opentrace restore --from <backup-file>")
+		return fmt.Errorf("usage: opentrace restore --from <backup-file> | --from-remote [--snapshot <name>]")
 	}
 
 	ctx := context.Background()
@@ -980,6 +1049,11 @@ type unixIngestServer struct {
 	path     string
 	wg       sync.WaitGroup
 	sem      chan struct{}
+	// acceptDone closes when the accept loop exits. WaitInFlight waits for it
+	// before wg.Wait: a wg.Add racing a Wait on a zero counter is a misuse of
+	// WaitGroup, and the loop can still be between Accept and Add when the
+	// listener closes.
+	acceptDone chan struct{}
 
 	closeOnce sync.Once
 }
@@ -1004,6 +1078,7 @@ func (s *unixIngestServer) WaitInFlight(ctx context.Context) {
 	}
 	done := make(chan struct{})
 	go func() {
+		<-s.acceptDone
 		s.wg.Wait()
 		close(done)
 	}()
@@ -1062,9 +1137,12 @@ func startUnixSocketListener(socketPath string, handler *ingest.Handler) (*unixI
 		listener: listener,
 		path:     socketPath,
 		sem:      make(chan struct{}, maxUnixConns),
+
+		acceptDone: make(chan struct{}),
 	}
 
 	go func() {
+		defer close(s.acceptDone)
 		for {
 			conn, err := listener.Accept()
 			if err != nil {

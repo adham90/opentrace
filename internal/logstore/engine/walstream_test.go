@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"bufio"
+	"os"
 	"runtime"
 	"testing"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
+	"github.com/adham90/opentrace/internal/logstore/wal"
 )
 
 // TestOversizedWALSearchDoesNotMaterializeTheHour is the guard for the failure
@@ -33,14 +36,13 @@ func TestStreamedWALScanDoesNotRetainTheHour(t *testing.T) {
 	// A budget of one byte is never satisfiable, so the scan takes the
 	// uncacheable path — the same one a real 90MB hour takes against a 16MB
 	// budget, without building 90MB here.
-	prevBytes := WALCacheBytes
-	WALCacheBytes = 1
-	t.Cleanup(func() { WALCacheBytes = prevBytes })
+	opts := DefaultOptions()
+	opts.WALCacheBytes = 1
 
 	// liveHeapAtEndOfScan walks every record and reports the heap still live when
 	// the last one is handed over, holding nothing itself.
 	liveHeapAtEndOfScan := func(live int) uint64 {
-		s, _ := benchStore(t, 0, live)
+		s, _ := benchStoreOpts(t, 0, live, opts)
 		paths := s.walPaths()
 
 		seen, peak := 0, uint64(0)
@@ -98,9 +100,9 @@ func TestOversizedWALSearchStillCorrect(t *testing.T) {
 		t.Fatalf("cached search: %v", err)
 	}
 
-	prevBytes := WALCacheBytes
-	WALCacheBytes = 1
-	t.Cleanup(func() { WALCacheBytes = prevBytes })
+	s.walCache.mu.Lock()
+	s.walCache.maxBytes = 1
+	s.walCache.mu.Unlock()
 
 	streamed, err := s.Search(params)
 	if err != nil {
@@ -120,5 +122,66 @@ func TestOversizedWALSearchStillCorrect(t *testing.T) {
 		if string(c.Body) != string(st.Body) {
 			t.Fatalf("row %d body differs: cached=%q streamed=%q", i, c.Body, st.Body)
 		}
+	}
+}
+
+// TestWALCacheStopsParsingAtTheBudget covers a WAL whose on-disk size passes
+// the pre-parse check while its parsed form does not fit — the normal case for
+// a busy hour, since entries are several times larger in memory than on disk.
+// The parse must stop when it crosses the budget instead of materializing the
+// whole file, and later queries must stream without parsing it again.
+func TestWALCacheStopsParsingAtTheBudget(t *testing.T) {
+	s, _ := benchStore(t, 0, 4000)
+	src := s.walPaths()[0]
+	path := src.path
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s.walCache.close()
+	s.walCache.mu.Lock()
+	s.walCache.maxBytes = info.Size() + 1
+	s.walCache.mu.Unlock()
+
+	allocs := func(fn func()) uint64 {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		fn()
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+
+	full := allocs(func() {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, _, err := wal.ReadEntriesFrom(bufio.NewReader(f)); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	var ok bool
+	first := allocs(func() { _, _, ok = s.walCache.cached(src) })
+	if ok {
+		t.Fatal("a WAL larger than the budget once parsed must not be cached")
+	}
+	if first >= full/2 {
+		t.Errorf("over-budget parse allocated %d bytes, a full parse %d: it did not stop at the budget", first, full)
+	}
+
+	second := allocs(func() { _, _, ok = s.walCache.cached(src) })
+	if ok || second > 64<<10 {
+		t.Errorf("second lookup re-parsed an over-budget WAL: cached=%v allocated %d bytes", ok, second)
+	}
+
+	s.walCache.mu.Lock()
+	used := s.walCache.used
+	s.walCache.mu.Unlock()
+	if used != 0 {
+		t.Errorf("over-budget WAL still accounts %d bytes in the cache", used)
 	}
 }

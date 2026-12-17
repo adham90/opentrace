@@ -24,8 +24,8 @@ func NewStores(db *bun.DB, logStore store.LogStore) store.Stores {
 		HealthCheckStore: NewHealthCheckStore(db),
 		AgentNoteStore:   NewAgentNoteStore(db),
 		ErrorImpactStore: NewErrorImpactStore(db),
-		TraceStore:       NewTraceStore(db),
 		CodeEntityStore:  NewCodeEntityStore(db),
 		DeployStore:      NewDeployStore(db),
+		PostIngestStore:  NewPostIngestStore(db),
 	}
 }

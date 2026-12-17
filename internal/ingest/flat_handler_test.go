@@ -9,7 +9,6 @@ import (
 
 	"github.com/adham90/opentrace/internal/logstore/adapter"
 	"github.com/adham90/opentrace/internal/logstore/engine"
-	logsingest "github.com/adham90/opentrace/internal/logstore/ingest"
 )
 
 // newTestFlatHandler builds a *Handler backed by a real engine (via the store
@@ -17,7 +16,7 @@ import (
 func newTestFlatHandler(t *testing.T) *Handler {
 	t.Helper()
 	dir := t.TempDir()
-	e, err := engine.NewStore(dir, nil, logsingest.PIIConfig{})
+	e, err := engine.NewStore(dir, engine.DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

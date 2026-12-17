@@ -1,3 +1,8 @@
+# WARNING: DigitalOcean App Platform has no persistent disks. Everything under
+# /data (all logs, users, API keys) is wiped on every redeploy, restart or
+# scale event. Use it only to try OpenTrace. For real use, run a Droplet with
+# an attached DigitalOcean Volume and scripts/install.sh:
+#   curl -fsSL https://raw.githubusercontent.com/adham90/opentrace/main/scripts/install.sh | OPENTRACE_DATA_DIR=/mnt/<volume> bash
 name: opentrace
 services:
   - name: opentrace

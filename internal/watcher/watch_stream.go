@@ -25,11 +25,12 @@ const (
 )
 
 // WatchStreamEvaluator reactively checks watches when new logs arrive.
-// It coordinates with the WatchScheduler through the DB — both paths
-// use last_checked_at as the single source of truth to prevent duplicate
-// evaluations.
+// It coordinates with the WatchScheduler through last_checked_at — both paths
+// write it via UpdateAfterCheck, and the ActiveWatchCache both read from keeps
+// it current in memory — to prevent duplicate evaluations.
 type WatchStreamEvaluator struct {
 	watchStore      store.WatchStore
+	watches         *ActiveWatchCache
 	evaluator       *WatchEvaluator
 	evidenceBuilder *WatchEvidenceBuilder
 	notifiers       []WatchAlertNotifier
@@ -50,7 +51,10 @@ type WatchStreamEvaluator struct {
 	evalWG sync.WaitGroup
 }
 
-// NewWatchStreamEvaluator creates a reactive stream evaluator.
+// NewWatchStreamEvaluator creates a reactive stream evaluator. Pass the same
+// *ActiveWatchCache every other writer uses, so a watch created anywhere in the
+// process is matched on the next batch; any other store is wrapped in a cache
+// private to the evaluator, which then only sees writes on its periodic reload.
 func NewWatchStreamEvaluator(
 	ctx context.Context,
 	watchStore store.WatchStore,
@@ -61,9 +65,14 @@ func NewWatchStreamEvaluator(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	watches, ok := watchStore.(*ActiveWatchCache)
+	if !ok {
+		watches = NewActiveWatchCache(watchStore)
+	}
 	return &WatchStreamEvaluator{
 		ctx:             ctx,
 		watchStore:      watchStore,
+		watches:         watches,
 		evaluator:       evaluator,
 		evidenceBuilder: evidenceBuilder,
 		notifiers:       notifiers,
@@ -72,9 +81,9 @@ func NewWatchStreamEvaluator(
 	}
 }
 
-// OnLogsReceived is called after new logs are ingested. It checks if any
-// active watch matches the incoming data and triggers async evaluation.
-// This method is non-blocking.
+// OnLogsReceived is called after new logs are ingested. It matches the batch
+// against the in-memory active watches and evaluates the due ones
+// asynchronously. It never touches the database and is non-blocking.
 func (s *WatchStreamEvaluator) OnLogsReceived(entries []store.LogEntry) {
 	if len(entries) == 0 {
 		return
@@ -88,14 +97,45 @@ func (s *WatchStreamEvaluator) OnLogsReceived(entries []store.LogEntry) {
 		}
 	}
 
+	due := s.dueWatches(services, time.Now())
+	if len(due) == 0 {
+		return
+	}
 	if !s.beginEval() {
 		// Shutting down, or semaphore full — skip to prevent goroutine explosion.
 		return
 	}
 	go func() {
 		defer s.endEval()
-		safe.Run("watcher.evaluateMatching", func() { s.evaluateMatching(services) })
+		safe.Run("watcher.evaluateDue", func() { s.evaluateDue(due) })
 	}()
+}
+
+// dueWatches returns the active watches that match the batch's services and
+// were not checked within half their interval.
+func (s *WatchStreamEvaluator) dueWatches(services map[string]bool, now time.Time) []store.Watch {
+	var due []store.Watch
+	for _, w := range s.watches.Active() {
+		// Only evaluate watches matching incoming services.
+		if w.Service != "" && !services[w.Service] {
+			continue
+		}
+
+		// Coordination: skip if recently checked (by scheduler or a previous
+		// stream eval). Both paths write last_checked_at via UpdateAfterCheck,
+		// which the cache mirrors into the snapshot.
+		if w.LastCheckedAt != nil {
+			ci := parseDurationOr(w.CheckInterval, defaultStreamCheckInterval)
+			// Use half the check interval as the minimum gap for reactive checks.
+			// This gives the stream evaluator a chance to fire mid-cycle while
+			// still preventing duplicate evaluations.
+			if now.Sub(*w.LastCheckedAt) < ci/2 {
+				continue
+			}
+		}
+		due = append(due, w)
+	}
+	return due
 }
 
 // beginEval reserves a semaphore slot and registers the evaluation with the
@@ -152,38 +192,12 @@ func (s *WatchStreamEvaluator) Stop() {
 	}
 }
 
-func (s *WatchStreamEvaluator) evaluateMatching(services map[string]bool) {
+func (s *WatchStreamEvaluator) evaluateDue(due []store.Watch) {
 	ctx, cancel := context.WithTimeout(s.ctx, streamEvalTimeout)
 	defer cancel()
 
-	watches, err := s.watchStore.List(ctx, store.ListWatchParams{Status: store.WatchStatusActive})
-	if err != nil {
-		slog.Warn("watch stream: listing watches", "error", err)
-		return
-	}
-
-	now := time.Now()
-
-	for _, w := range watches {
-		// Only evaluate watches matching incoming services.
-		if w.Service != "" && !services[w.Service] {
-			continue
-		}
-
-		// Coordination: skip if recently checked (by scheduler or a previous stream eval).
-		// Both paths write last_checked_at via UpdateAfterCheck, so this is the single
-		// source of truth — no in-memory state needed.
-		if w.LastCheckedAt != nil {
-			ci := parseDurationOr(w.CheckInterval, defaultStreamCheckInterval)
-			// Use half the check interval as the minimum gap for reactive checks.
-			// This gives the stream evaluator a chance to fire mid-cycle while
-			// still preventing duplicate evaluations.
-			if now.Sub(*w.LastCheckedAt) < ci/2 {
-				continue
-			}
-		}
-
-		s.evaluateOne(ctx, &w)
+	for i := range due {
+		s.evaluateOne(ctx, &due[i])
 	}
 }
 

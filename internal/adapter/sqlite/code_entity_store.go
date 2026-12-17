@@ -109,6 +109,36 @@ func (s *codeEntityStore) IncrementError(ctx context.Context, entityType store.C
 	return nil
 }
 
+// codeEntityErrorCols is the column count of the batched code_entities insert.
+const codeEntityErrorCols = 7
+
+// incrementCodeEntityErrors adds a batch's per-entity error counts with one
+// multi-row upsert per chunk, instead of one IncrementError statement per path
+// per error entry.
+func incrementCodeEntityErrors(ctx context.Context, db bun.IDB, hits []store.CodeEntityErrorHit) error {
+	now := rfc3339(time.Now())
+	return chunkBounds(len(hits), func(start, end int) error {
+		chunk := hits[start:end]
+		args := make([]any, 0, len(chunk)*codeEntityErrorCols)
+		for _, h := range chunk {
+			args = append(args, string(h.EntityType), h.EntityName, h.Service, h.Count, now, now, now)
+		}
+		_, err := db.NewRaw(`
+			INSERT INTO code_entities (entity_type, entity_name, service, error_count, last_error_at, created_at, updated_at)
+			VALUES `+valuesPlaceholders(len(chunk), codeEntityErrorCols)+`
+			ON CONFLICT(entity_type, entity_name, service) DO UPDATE SET
+			  error_count = error_count + excluded.error_count,
+			  last_error_at = excluded.last_error_at,
+			  updated_at = excluded.updated_at`,
+			args...,
+		).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("incrementing error counts: %w", err)
+		}
+		return nil
+	})
+}
+
 func (s *codeEntityStore) IncrementInvestigation(ctx context.Context, entityType store.CodeEntityType, entityName, service string) error {
 	now := rfc3339(time.Now().UTC())
 	_, err := s.db.NewRaw(`

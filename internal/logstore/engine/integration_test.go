@@ -19,7 +19,7 @@ var _ = bytes.Contains
 func TestIntegrationEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	pii := ingest.DefaultPIIConfig()
-	s, err := NewStore(dir, nil, pii)
+	s, err := NewStore(dir, optionsWithPII(pii))
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestIntegrationEndToEnd(t *testing.T) {
 // TestIntegrationConcurrentIngestAndSearch tests concurrent writes and reads.
 func TestIntegrationConcurrentIngestAndSearch(t *testing.T) {
 	dir := t.TempDir()
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -298,7 +298,7 @@ func TestIntegrationConcurrentIngestAndSearch(t *testing.T) {
 // TestIntegrationIngestSealSearchCycle tests the full write → seal → read cycle.
 func TestIntegrationIngestSealSearchCycle(t *testing.T) {
 	dir := t.TempDir()
-	s, err := NewStore(dir, nil, ingest.PIIConfig{})
+	s, err := NewStore(dir, DefaultOptions())
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}

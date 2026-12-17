@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync"
 	"testing"
@@ -431,6 +432,33 @@ func TestHandleConnectScript_ServerURLInference(t *testing.T) {
 
 	if !bytes.Contains(w2.Body.Bytes(), []byte("http://localhost:8080")) {
 		t.Error("expected HTTP URL in script")
+	}
+}
+
+// TestHandleConnectScript_PointsAtAgentDocs checks the script ends by telling
+// the user where the agent-instructions snippet lives, and is still valid bash
+// (the pointer goes through fmt, so a stray verb would corrupt the script).
+func TestHandleConnectScript_PointsAtAgentDocs(t *testing.T) {
+	h := &handler{cfg: &config.Config{}, loginTracker: newLoginTracker()}
+	req := httptest.NewRequest("GET", "/connect", nil)
+	req.Host = "example.com"
+	w := httptest.NewRecorder()
+
+	h.handleConnectScript(w, req)
+
+	body := w.Body.String()
+	if !strings.Contains(body, agentDocsURL) {
+		t.Fatalf("connect script does not mention %s", agentDocsURL)
+	}
+	if strings.Contains(body, "%!") {
+		t.Fatal("connect script contains a fmt formatting error")
+	}
+	if _, err := exec.LookPath("bash"); err == nil {
+		cmd := exec.Command("bash", "-n")
+		cmd.Stdin = strings.NewReader(body)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("bash -n rejected the script: %v\n%s", err, out)
+		}
 	}
 }
 
