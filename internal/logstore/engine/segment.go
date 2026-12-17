@@ -161,6 +161,14 @@ func (sm *SegmentManager) recoverDir(dirPath, dirName string, currentHour int64)
 	}
 }
 
+// replace swaps in a whole sorted segment list. A reader store rebuilds its
+// list from the directory rather than registering the seals it never ran.
+func (sm *SegmentManager) replace(segments []*LoadedSegment) {
+	sm.mu.Lock()
+	sm.segments = segments
+	sm.mu.Unlock()
+}
+
 // Register adds a newly sealed segment to the manager.
 func (sm *SegmentManager) Register(hour int64, meta *SegmentMeta) {
 	sm.mu.Lock()

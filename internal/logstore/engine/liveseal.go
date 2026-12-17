@@ -68,6 +68,9 @@ func (s *Store) SealLiveChunks() error {
 // whatever arrived while it ran, and a busy hour would end up in twice as many
 // chunks as a regular seal makes.
 func (s *Store) sealLive(fullOnly bool) error {
+	if s.reader != nil {
+		return ErrReadOnly
+	}
 	s.sealMu.Lock()
 	defer s.sealMu.Unlock()
 

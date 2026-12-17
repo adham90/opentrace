@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -16,6 +17,11 @@ type walSource struct {
 	path     string
 	skipRows int   // rows at the head of the file that are already in chunks
 	offset   int64 // byte offset of row skipRows
+	// file, when set, is an open handle on the WAL that is read instead of
+	// path: a reader store pins the owner's WAL so a rotation or seal cannot
+	// pull it out from under a query (see reader.go). It is read by offset
+	// only and never closed by the query.
+	file *os.File
 }
 
 // queryView returns the two halves of the searchable world for a time range,
@@ -28,6 +34,10 @@ type walSource struct {
 // and seal registration also hold, so a row is never missing from both halves
 // (the old "seal blackout") nor present in both (double counting).
 func (s *Store) queryView(start, end time.Time) ([]*LoadedSegment, []walSource) {
+	if s.reader != nil {
+		view, srcs := s.readerView()
+		return view.SegmentsInRange(start, end), srcs
+	}
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	segs := s.segments.SegmentsInRange(start, end)
@@ -45,6 +55,10 @@ func (s *Store) queryView(start, end time.Time) ([]*LoadedSegment, []walSource) 
 // walPaths returns every WAL source a query must scan. Caller must not hold
 // pendingMu.
 func (s *Store) walPaths() []walSource {
+	if s.reader != nil {
+		_, srcs := s.readerView()
+		return srcs
+	}
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	return s.walPathsLocked()

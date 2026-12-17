@@ -20,7 +20,11 @@ var ErrEntryNotFound = errors.New("log entry not found")
 func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 	hour, _, _ := DecodeID(id)
 
-	seg := s.segments.FindSegmentByID(id)
+	segments, srcs := s.segments, []walSource(nil)
+	if s.reader != nil {
+		segments, srcs = s.readerView()
+	}
+	seg := segments.FindSegmentByID(id)
 	if seg == nil {
 		// Not in a sealed segment: the chunked prefix of an unsealed hour, or
 		// failing that the WAL rows after it.
@@ -31,7 +35,10 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 		}
 	}
 	if seg == nil {
-		return findInWALs(s.walCache, s.walPaths(), id)
+		if srcs == nil {
+			srcs = s.walPaths()
+		}
+		return findInWALs(s.walCache, srcs, id)
 	}
 
 	chunkNum, row, ok := locatePhysicalChunk(seg.Meta, id)

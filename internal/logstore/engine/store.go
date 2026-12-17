@@ -63,12 +63,19 @@ type Store struct {
 	liveKick chan struct{}
 	liveStop chan struct{}
 	liveDone chan struct{}
+
+	// reader is set, and writer nil, on a store opened with Options.Reader
+	// (see reader.go).
+	reader *readerState
 }
 
 // NewStore creates and initializes the segmented log store. Start opts from
 // DefaultOptions.
 func NewStore(dataDir string, opts Options) (*Store, error) {
 	opts = opts.normalized()
+	if opts.Reader {
+		return newReaderStore(dataDir, opts), nil
+	}
 	ring := NewRingBuffer()
 
 	writer, err := newWALWriter(dataDir, ring, opts)
@@ -100,18 +107,42 @@ func NewStore(dataDir string, opts Options) (*Store, error) {
 	if opts.MaxConcurrentQueries > 0 {
 		s.querySem = make(chan struct{}, opts.MaxConcurrentQueries)
 	}
-	if !opts.Reader {
-		_, walPath := writer.current()
-		clearUncommittedChunks(filepath.Dir(walPath))
-		s.startLiveSealer()
-	}
+	_, walPath := writer.current()
+	clearUncommittedChunks(filepath.Dir(walPath))
+	s.startLiveSealer()
 	return s, nil
+}
+
+// newReaderStore opens dataDir for queries only. It creates, renames, deletes
+// and fsyncs nothing: there is no WAL writer, no recovery and no live sealer,
+// and a missing directory reads as empty.
+func newReaderStore(dataDir string, opts Options) *Store {
+	s := &Store{
+		dataDir:      dataDir,
+		segments:     &SegmentManager{dataDir: dataDir, chunkEntries: opts.SealChunkEntries},
+		ring:         NewRingBuffer(),
+		pendingSeals: make(map[int64]string),
+		live:         make(map[int64]*liveSegment),
+		walCache:     newWALCache(opts.WALCacheBytes, opts.WALCacheMaxEntries),
+		columns:      newColumnCache(opts.ColumnCacheBytes),
+		indexes:      index.NewCache(opts.IndexCacheBytes),
+		opts:         opts,
+		reader:       newReaderState(dataDir),
+	}
+	if opts.MaxConcurrentQueries > 0 {
+		s.querySem = make(chan struct{}, opts.MaxConcurrentQueries)
+	}
+	return s
 }
 
 // Close shuts down the store gracefully.
 func (s *Store) Close() error {
 	s.stopLiveSealer()
 	s.walCache.close()
+	if s.reader != nil {
+		s.reader.close()
+		return nil
+	}
 	return s.writer.Close()
 }
 
@@ -120,6 +151,9 @@ func (s *Store) Close() error {
 // Ingest processes and stores a batch of log entries.
 // Runs the full pipeline: sampling → PII scrub → error extraction → log expansion → WAL append.
 func (s *Store) Ingest(entries []chunk.Entry) ([]chunk.Entry, error) {
+	if s.reader != nil {
+		return nil, ErrReadOnly
+	}
 	processed := s.pipeline.Process(entries)
 	if len(processed) == 0 {
 		return nil, nil
@@ -143,6 +177,9 @@ func (s *Store) Ingest(entries []chunk.Entry) ([]chunk.Entry, error) {
 
 // SealCurrentHour triggers sealing of the current hour's WAL.
 func (s *Store) SealCurrentHour() error {
+	if s.reader != nil {
+		return ErrReadOnly
+	}
 	s.sealMu.Lock()
 	defer s.sealMu.Unlock()
 
@@ -231,6 +268,9 @@ func (s *Store) retryPendingSeals() {
 
 // Prune deletes segments older than the given retention duration.
 func (s *Store) Prune(retention time.Duration) (int, error) {
+	if s.reader != nil {
+		return 0, ErrReadOnly
+	}
 	return s.segments.Prune(retention)
 }
 
