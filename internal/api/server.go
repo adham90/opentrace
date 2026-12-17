@@ -66,7 +66,6 @@ type Server struct {
 	reliabilityProvider ReliabilityProvider
 	sseServer           *mcp.SSEHandler
 	sseAPILimiter       *RateLimiter
-	streamableServer    *mcp.StreamableHTTPHandler
 	loginLimiter        *RateLimiter
 	apiLimiter          *RateLimiter
 	ingestLimiter       *RateLimiter
@@ -227,19 +226,18 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 
 	// MCP transport — authenticated via Bearer token (MCP token).
 	if srv.userStore != nil && srv.registry != nil {
-		// Streamable HTTP transport (MCP spec 2025-06-18+)
+		// Streamable HTTP transport (MCP spec 2025-06-18+), stateless.
 		streamableServer := srv.setupMCPStreamableHTTP()
-		srv.streamableServer = streamableServer
 		router.Route("/mcp", func(r chi.Router) {
 			r.Use(apiLimiter.Middleware)
 			r.Use(srv.MCPTokenAuth)
-			// Bind the session to the authenticated user so the SDK rejects a
-			// request that presents someone else's Mcp-Session-Id.
+			// Publish the user as auth.TokenInfo for the SDK.
 			r.Use(mcpTokenInfoBridge)
-			// The streamable transport keeps a hanging GET open for
-			// server->client messages and can stream a POST response for
-			// minutes; the global WriteTimeout would tear both down. Same
-			// reason prepareSSE exists for the legacy /mcp-sse path.
+			// Give activity rows a stable identity without server sessions.
+			r.Use(mcpActivitySession)
+			// A POST response can stream for minutes; the global WriteTimeout
+			// would tear it down. Same reason prepareSSE exists for the legacy
+			// /mcp-sse path.
 			r.Handle("/*", prepareSSE(streamableServer))
 		})
 

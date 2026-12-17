@@ -245,3 +245,16 @@ func TestActivityLog_RecordsUserAndEnvironment(t *testing.T) {
 		t.Error("SessionID should never be empty")
 	}
 }
+
+// TestActivityLog_SessionFromContext — the stateless HTTP transport has no SDK
+// session to read, so the identity it attaches to the context must win, and a
+// sessionless call still gets the stdio placeholder.
+func TestActivityLog_SessionFromContext(t *testing.T) {
+	ctx := WithActivitySession(context.Background(), "client-abc")
+	if got := runLoggedCall(t, ctx, map[string]any{"action": "list"}).SessionID; got != "client-abc" {
+		t.Errorf("SessionID = %q, want client-abc", got)
+	}
+	if got := runLoggedCall(t, context.Background(), map[string]any{"action": "list"}).SessionID; got != defaultSessionID {
+		t.Errorf("SessionID = %q, want %q", got, defaultSessionID)
+	}
+}

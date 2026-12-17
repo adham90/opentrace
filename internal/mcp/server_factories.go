@@ -97,12 +97,7 @@ func wrapWithActivityLog(deps Deps, toolName string, handler ToolHandlerFunc) To
 		// Attribution: who called, on which session, for which env. All three
 		// are available from the authenticated ctx / request and the audit
 		// surfaces are useless without them.
-		sessionID := defaultSessionID
-		if request != nil && request.Session != nil {
-			if id := request.Session.ID(); id != "" {
-				sessionID = id
-			}
-		}
+		sessionID := activitySessionID(ctx, request)
 
 		// Log via bounded activity logger to avoid unbounded goroutine growth.
 		if deps.ActivityLogger != nil {
@@ -121,6 +116,37 @@ func wrapWithActivityLog(deps Deps, toolName string, handler ToolHandlerFunc) To
 
 		return result, err
 	}
+}
+
+// activitySessionKey carries the activity session identity in a context.
+type activitySessionKey struct{}
+
+// WithActivitySession attaches the identity that activity rows for calls made
+// under ctx are grouped by. The stateless HTTP transport sets it per request,
+// since there is no server-side session whose id would be stable.
+func WithActivitySession(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, activitySessionKey{}, id)
+}
+
+// ActivitySessionFromContext returns the identity set by WithActivitySession.
+func ActivitySessionFromContext(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(activitySessionKey{}).(string)
+	return id, ok && id != ""
+}
+
+// activitySessionID resolves an activity row's session: the transport-supplied
+// identity first, then the SDK session id (the legacy SSE transport), then
+// defaultSessionID for sessionless calls (stdio, internal dispatch).
+func activitySessionID(ctx context.Context, request *mcp.CallToolRequest) string {
+	if id, ok := ActivitySessionFromContext(ctx); ok {
+		return id
+	}
+	if request != nil && request.Session != nil {
+		if id := request.Session.ID(); id != "" {
+			return id
+		}
+	}
+	return defaultSessionID
 }
 
 // truncatePreview clips a preview string to the persisted maximum.
