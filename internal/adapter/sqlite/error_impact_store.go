@@ -32,15 +32,94 @@ func (s *errorImpactStore) TrackImpact(ctx context.Context, fingerprint, environ
 	return trackErrorImpact(ctx, s.db, fingerprint, environment, userID, contextData, logID, service)
 }
 
+// TrackImpactBatch records a batch's impacts with one multi-row upsert per
+// chunk (see writeErrorImpactDeltas). A batch without trackable entries opens
+// no transaction.
 func (s *errorImpactStore) TrackImpactBatch(ctx context.Context, entries []store.LogEntry) error {
-	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		for i := range entries {
-			e := &entries[i]
-			if err := trackErrorImpact(ctx, tx, e.ErrorFingerprint, e.Environment, e.UserID, e.Metadata, e.ID, e.Service); err != nil {
-				return err
-			}
-		}
+	deltas := coalesceErrorImpacts(entries)
+	if len(deltas) == 0 {
 		return nil
+	}
+	return s.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return writeErrorImpactDeltas(ctx, tx, deltas)
+	})
+}
+
+// errorImpactKey identifies one error_impacts row.
+type errorImpactKey struct {
+	fingerprint string
+	environment string
+	userID      string
+}
+
+// errorImpactDelta is one error_impacts row's share of an ingest batch.
+type errorImpactDelta struct {
+	first *store.LogEntry
+	last  *store.LogEntry
+	count int
+}
+
+// coalesceErrorImpacts folds a batch into one delta per (fingerprint,
+// environment, user), in first-seen order. The first entry supplies service
+// (written only on insert); the last supplies the context and log ID.
+func coalesceErrorImpacts(entries []store.LogEntry) []*errorImpactDelta {
+	var deltas []*errorImpactDelta
+	index := make(map[errorImpactKey]*errorImpactDelta)
+	for i := range entries {
+		e := &entries[i]
+		if e.ErrorFingerprint == "" || e.UserID == "" {
+			continue
+		}
+		key := errorImpactKey{e.ErrorFingerprint, e.Environment, e.UserID}
+		d, ok := index[key]
+		if !ok {
+			d = &errorImpactDelta{first: e}
+			index[key] = d
+			deltas = append(deltas, d)
+		}
+		d.last = e
+		d.count++
+	}
+	return deltas
+}
+
+// trackErrorImpacts applies a batch's impacts on db (normally a tx).
+func trackErrorImpacts(ctx context.Context, db bun.IDB, entries []store.LogEntry) error {
+	deltas := coalesceErrorImpacts(entries)
+	if len(deltas) == 0 {
+		return nil
+	}
+	return writeErrorImpactDeltas(ctx, db, deltas)
+}
+
+// errorImpactInsertCols is the column count of the batched error_impacts insert.
+const errorImpactInsertCols = 9
+
+// writeErrorImpactDeltas upserts coalesced deltas, one statement per chunk.
+func writeErrorImpactDeltas(ctx context.Context, db bun.IDB, deltas []*errorImpactDelta) error {
+	now := rfc3339(time.Now())
+	return chunkBounds(len(deltas), func(start, end int) error {
+		chunk := deltas[start:end]
+		args := make([]any, 0, len(chunk)*errorImpactInsertCols)
+		for _, d := range chunk {
+			ctxJSON, _ := json.Marshal(d.last.Metadata)
+			args = append(args,
+				d.first.ErrorFingerprint, d.first.Environment, d.first.UserID, d.first.Service,
+				now, now, string(ctxJSON), d.last.ID, d.count,
+			)
+		}
+		_, err := db.NewRaw(`
+			INSERT INTO error_impacts (error_fingerprint, environment, user_id, service, first_seen_at, last_seen_at,
+				last_context, last_log_id, occurrence_count)
+			VALUES `+valuesPlaceholders(len(chunk), errorImpactInsertCols)+`
+			ON CONFLICT(error_fingerprint, environment, user_id) DO UPDATE SET
+				occurrence_count = occurrence_count + excluded.occurrence_count,
+				last_seen_at = excluded.last_seen_at,
+				last_context = excluded.last_context,
+				last_log_id = excluded.last_log_id`,
+			args...,
+		).Exec(ctx)
+		return err
 	})
 }
 

@@ -180,6 +180,7 @@ func NewServerWithDeps(deps ServerDeps) *Server {
 		ErrorImpactStore: deps.Stores.ErrorImpactStore,
 		CodeEntityStore:  deps.Stores.CodeEntityStore,
 		DeployStore:      deps.Stores.DeployStore,
+		PostIngestStore:  deps.Stores.PostIngestStore,
 		DSStore:          deps.Stores.DSStore,
 		Registry:         deps.Registry,
 		Cfg:              deps.Cfg,
