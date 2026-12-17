@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"strconv"
 
 	enc "github.com/adham90/opentrace/internal/logstore/encoding"
 )
@@ -50,6 +51,15 @@ type Writer struct {
 	entries   []Entry
 	offset    uint64
 	directory []DirectoryEntry
+
+	// Per-column scratch, reused across the columns of one chunk. Every
+	// column used to extract into fresh slices of n values, so a chunk
+	// allocated a few dozen n-sized slices only to drop each after encoding.
+	// No encoder retains the slice it is handed.
+	strs    []string
+	ints    []int64
+	optPtrs []*int64
+	optVals []int64
 }
 
 // NewWriter creates a chunk writer that will write to the given path.
@@ -239,8 +249,10 @@ func (w *Writer) encodeColumn(col ColumnDef) ([]byte, int, error) {
 
 // extractInt64 extracts a non-nullable int64 column.
 func (w *Writer) extractInt64(name string) []int64 {
-	values := make([]int64, len(w.entries))
-	for i, e := range w.entries {
+	w.ints = resize(w.ints, len(w.entries))
+	values := w.ints
+	for i := range w.entries {
+		e := &w.entries[i]
 		switch name {
 		case "id":
 			values[i] = e.ID
@@ -255,8 +267,11 @@ func (w *Writer) extractInt64(name string) []int64 {
 
 // extractString extracts a string column (empty string = null for sparse).
 func (w *Writer) extractString(name string) []string {
-	values := make([]string, len(w.entries))
-	for i, e := range w.entries {
+	w.strs = resize(w.strs, len(w.entries))
+	values := w.strs
+	for i := range w.entries {
+		e := &w.entries[i]
+		values[i] = ""
 		switch name {
 		case "level":
 			values[i] = e.Level
@@ -290,7 +305,7 @@ func (w *Writer) extractString(name string) []string {
 			values[i] = e.Path
 		case "status":
 			if e.Status > 0 {
-				values[i] = fmt.Sprintf("%d", e.Status)
+				values[i] = strconv.Itoa(e.Status)
 			}
 		case "host":
 			values[i] = e.Host
@@ -322,8 +337,12 @@ func (w *Writer) extractString(name string) []string {
 // extractOptionalInt64 extracts a nullable int64 column.
 // Zero values are treated as null for sparse columns.
 func (w *Writer) extractOptionalInt64(name string) []*int64 {
-	values := make([]*int64, len(w.entries))
-	for i, e := range w.entries {
+	w.optPtrs = resize(w.optPtrs, len(w.entries))
+	w.optVals = resize(w.optVals, len(w.entries))
+	values := w.optPtrs
+	for i := range w.entries {
+		e := &w.entries[i]
+		values[i] = nil
 		var v int64
 		var present bool
 		switch name {
@@ -359,11 +378,20 @@ func (w *Writer) extractOptionalInt64(name string) []*int64 {
 			v, present = int64(e.QueueMs), e.QueueMs > 0
 		}
 		if present {
-			val := v
-			values[i] = &val
+			w.optVals[i] = v
+			values[i] = &w.optVals[i]
 		}
 	}
 	return values
+}
+
+// resize returns s with length n, reusing its backing array when it is large
+// enough. Callers overwrite every element.
+func resize[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
 }
 
 // extractOptionalBool extracts a nullable bool column.
