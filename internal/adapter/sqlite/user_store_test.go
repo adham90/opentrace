@@ -2,8 +2,10 @@ package sqlite
 
 import (
 	"context"
+	"io/fs"
 	"testing"
 
+	"github.com/adham90/opentrace/migrations"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
@@ -587,7 +589,6 @@ func TestUserStore_AllowedEnvironments_RoundTrip(t *testing.T) {
 	}{
 		{"single", []string{"production"}},
 		{"multi", []string{"staging", "production"}},
-		{"wildcard", []string{"*"}},
 		{"custom_names", []string{"qa", "eu-prod", "pr-1234"}},
 	}
 
@@ -699,73 +700,59 @@ func TestUserStore_AllowedEnvironments_Update(t *testing.T) {
 	}
 }
 
-func TestUserStore_AllowedEnvironments_BackfillMigration(t *testing.T) {
-	// Ensure that the one-shot backfill in 000001_init.up.sql sets
-	// allowed_environments=["*"] for pre-existing users with an MCP token.
-	// We simulate the pre-multi-env state by clearing the column for a
-	// token-bearing user, then re-running the backfill SQL.
+// TestUserStore_ExplicitEnvScopesMigration proves 000008 leaves no "*" in any
+// token scope: a wildcard becomes the default env, other entries survive, and
+// scopes without "*" are untouched.
+func TestUserStore_ExplicitEnvScopesMigration(t *testing.T) {
 	db := setupTestDB(t)
 	us := NewUserStore(db)
 	ctx := context.Background()
 
-	// Seed a user with an MCP token but explicitly empty scope, as if they
-	// predate the multi-env feature.
-	u, err := us.Create(ctx, store.CreateUserParams{
-		Email:        "legacy@example.com",
-		PasswordHash: "h",
-		DisplayName:  "Legacy",
-		Role:         store.RoleAdmin,
-		MCPToken:     ptrString("legacy-token-xyz"),
-	})
+	migration, err := fs.ReadFile(migrations.FS, "000008_explicit_env_scopes.up.sql")
 	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-	// Ensure legacy state: empty JSON array and mcp_token set. New users
-	// default to []; simulate pre-migration by leaving it as [].
-	if u.AllowedEnvironments == nil || len(u.AllowedEnvironments) != 0 {
-		t.Fatalf("seed: expected [], got %v", u.AllowedEnvironments)
+		t.Fatalf("reading migration: %v", err)
 	}
 
-	// Re-run the backfill statement from the migration.
-	_, err = db.DB.ExecContext(ctx, `
-		UPDATE users SET allowed_environments = '["*"]'
-		  WHERE allowed_environments = '[]'
-		    AND mcp_token IS NOT NULL`)
-	if err != nil {
-		t.Fatalf("backfill: %v", err)
+	cases := []struct {
+		name  string
+		scope string
+		want  []string
+	}{
+		{"wildcard", `["*"]`, []string{"production"}},
+		{"wildcard_mixed", `["staging","*"]`, []string{"production", "staging"}},
+		{"wildcard_with_default", `["*","production"]`, []string{"production"}},
+		{"explicit", `["staging"]`, []string{"staging"}},
+		{"empty", `[]`, []string{}},
+	}
+	ids := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		u, err := us.Create(ctx, store.CreateUserParams{
+			Email:        tc.name + "@example.com",
+			PasswordHash: "h",
+			DisplayName:  tc.name,
+			Role:         store.RoleMember,
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", tc.name, err)
+		}
+		if _, err := db.DB.ExecContext(ctx, `UPDATE users SET allowed_environments = ? WHERE id = ?`, tc.scope, u.ID); err != nil {
+			t.Fatalf("seed %s: %v", tc.name, err)
+		}
+		ids[tc.name] = u.ID
 	}
 
-	got, err := us.GetByID(ctx, u.ID)
-	if err != nil {
-		t.Fatalf("GetByID: %v", err)
-	}
-	if !equalSlices(got.AllowedEnvironments, []string{"*"}) {
-		t.Errorf("after backfill: %v, want [\"*\"]", got.AllowedEnvironments)
+	if _, err := db.DB.ExecContext(ctx, string(migration)); err != nil {
+		t.Fatalf("migration: %v", err)
 	}
 
-	// A tokenless user stays with [] (no backfill).
-	u2, err := us.Create(ctx, store.CreateUserParams{
-		Email:        "tokenless@example.com",
-		PasswordHash: "h",
-		DisplayName:  "Tokenless",
-		Role:         store.RoleMember,
-	})
-	if err != nil {
-		t.Fatalf("Create tokenless: %v", err)
-	}
-	_, err = db.DB.ExecContext(ctx, `
-		UPDATE users SET allowed_environments = '["*"]'
-		  WHERE allowed_environments = '[]'
-		    AND mcp_token IS NOT NULL`)
-	if err != nil {
-		t.Fatalf("backfill 2: %v", err)
-	}
-	got2, err := us.GetByID(ctx, u2.ID)
-	if err != nil {
-		t.Fatalf("GetByID tokenless: %v", err)
-	}
-	if got2.AllowedEnvironments == nil || len(got2.AllowedEnvironments) != 0 {
-		t.Errorf("tokenless user should keep []: %v", got2.AllowedEnvironments)
+	for _, tc := range cases {
+		got, err := us.GetByID(ctx, ids[tc.name])
+		if err != nil {
+			t.Fatalf("GetByID %s: %v", tc.name, err)
+		}
+		if !equalSlices(got.AllowedEnvironments, tc.want) {
+			t.Errorf("%s: scope = %v, want %v", tc.name, got.AllowedEnvironments, tc.want)
+		}
 	}
 }
 

@@ -171,10 +171,8 @@ func HandleWatchCreate(ctx context.Context, d WatchesDeps, args map[string]any) 
 		return NewToolResultError("conditions is required (pass a condition tree or metric/operator/threshold)"), nil
 	}
 
-	// Watches require a concrete env — no legacy-wildcard fallback, no "*"
-	// acceptance (decision #6 in docs/multi-env-support.md). Users of legacy
-	// ["*"] tokens must specify environment=... explicitly when creating
-	// a watch.
+	// Watches require a concrete env — no "*" acceptance (decision #6 in
+	// docs/multi-env-support.md).
 	envArg, err := ResolveEnvStrict(ctx, args)
 	if err != nil {
 		return NewToolResultError(err.Error()), nil

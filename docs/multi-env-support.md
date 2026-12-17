@@ -41,25 +41,22 @@ A user has **one MCP token**. The token carries `allowed_environments` — the s
 
 - Token scoped to **one env** (e.g. `["production"]`): `environment` is auto-filled from the token. Agent never thinks about it.
 - Token scoped to **multiple envs** (e.g. `["staging","production"]`): `environment` is **required** on every read/write call. Server returns clear error if missing.
-- Token scoped to **`["*"]`**: same as multi-env — `environment` required, with one exception (see decision #4 below).
 
 **Why:** preserves the agent-friendly UX in the common case (one env per project) while making multi-env explicit and safe.
 
-### 4. Backward-compat fallback for legacy `["*"]` tokens
+### 4. No wildcard token scope
 
-Existing tokens (pre-multi-env) are backfilled to `["*"]` so reads still work. But after PR 3, write handlers would suddenly require explicit env, breaking every existing `watches:create` or `connectors:create` call.
+A token lists every environment it may touch. `*` is not a scope: `/connect` rejects it, and an entry only ever matches an environment of the same name, so a stray `*` grants nothing. Migration 000008 rewrote the `["*"]` scopes that 000001 once backfilled onto pre-multi-env tokens to `["production"]` (plus any explicit envs they already listed).
 
-**Rule:** if scope is `["*"]` AND `environment` is missing, fall back to `OPENTRACE_DEFAULT_ENV` and emit a `slog.Warn` with `event="env_fallback"` so the admin sees the deprecation. **Only applies to `["*"]`** — explicit multi-env tokens like `["staging","prod"]` still require the arg. Sunset plan: log warnings for 3 releases, then remove the fallback.
-
-**Why:** the only safe way to ship PR 3 without a flag day is to grandfather `["*"]` tokens through the default. Explicit multi-env tokens are new and can have stricter rules from day one.
+**Why:** a scoped token must never see another env's data, and one explicit rule is easier to audit than a grandfathered exception.
 
 ### 5. Default new-token scope is single-env
 
-When `/connect` mints a new token, it defaults to a single env (`OPENTRACE_DEFAULT_ENV`, default `production`). Multi-env / `*` is opt-in by selecting multiple envs at the prompt.
+When `/connect` mints a new token, it defaults to a single env (`OPENTRACE_DEFAULT_ENV`, default `production`). Multi-env is opt-in by listing several envs at the prompt.
 
 ### 6. Watches are strictly single-env, no fallback, no `*`
 
-A watch's `environment` field is required and cannot be `*`. The `WatchCreate` handler **does not use** the `["*"]` backward-compat fallback — even legacy `*` tokens must pass `environment` explicitly when creating a watch.
+A watch's `environment` field is required and cannot be `*`. `WatchCreate` resolves it with `ResolveEnvStrict`, which rejects `environment="*"` before the scope check.
 
 **Why:** thresholds differ between envs. A `*` watch would fire on the wrong data and create false alerts. Watch creation is rare enough that an explicit param is fine.
 
@@ -67,7 +64,7 @@ A watch's `environment` field is required and cannot be `*`. The `WatchCreate` h
 
 Connectors carry their own `environment`. Two scope-mismatch cases:
 
-- **Single-env connector × cross-env (or wider-scope) caller:** caller must specify `environment` matching the connector's env. A `*`-scoped agent querying a `production` connector must pass `environment="production"`.
+- **Single-env connector × cross-env (or wider-scope) caller:** caller must specify `environment` matching the connector's env. A multi-env agent querying a `production` connector must pass `environment="production"`.
 - **`*`-connector × single-env caller:** allowed, but tool result includes a banner: `note: connector "warehouse" is shared across environments — these results are not scoped to your env (staging)`.
 
 **Why:** prevents accidentally hitting prod database from a staging session, and prevents the agent from misattributing shared-infra results to its current env.
@@ -217,9 +214,7 @@ Store layer                               — receives Environment in params
 
 // ResolveEnv returns the env to operate on, or an error.
 //   - If args["environment"] is provided: must be in scope, returned as-is.
-//   - If not provided and scope is exactly one non-* env: that env, auto-filled.
-//   - If not provided and scope is exactly ["*"]: OPENTRACE_DEFAULT_ENV +
-//     deprecation warning (backward compat for legacy tokens).
+//   - If not provided and scope is exactly one env: that env, auto-filled.
 //   - If not provided and scope is multi-env (e.g. ["staging","prod"]): error.
 func ResolveEnv(ctx context.Context, args map[string]any) (string, error) {
     scope := mcp.ScopeFromContext(ctx)
@@ -237,36 +232,20 @@ func ResolveEnv(ctx context.Context, args map[string]any) (string, error) {
         return env, nil
     }
 
-    // Legacy ["*"] backward compat: fall back to default with warning.
-    if scope.IsLegacyWildcard() {
-        env := config.DefaultEnv()  // OPENTRACE_DEFAULT_ENV
-        slog.Warn("env fallback",
-            "event", "env_fallback",
-            "scope", "*",
-            "fallback_env", env,
-            "tool", ToolNameFromCtx(ctx),
-        )
-        return env, nil
-    }
-
     return "", fmt.Errorf("environment required — choose from %v", scope.Allowed)
 }
 
-// ResolveEnvStrict is used by HandleWatchCreate (and any other path that
-// must NOT use the legacy fallback). Rejects ["*"] without an explicit env.
+// ResolveEnvStrict is used by HandleWatchCreate: ResolveEnv, but an explicit
+// environment="*" (the shared-connector marker) is rejected outright.
 func ResolveEnvStrict(ctx context.Context, args map[string]any) (string, error) {
-    scope := mcp.ScopeFromContext(ctx)
-    requested := ArgString(args, "environment")
-    if requested == "*" {
+    if ArgString(args, "environment") == "*" {
         return "", fmt.Errorf("watches require a specific environment, not *")
     }
-    // Same as ResolveEnv but skips the legacy fallback branch.
-    // ...
+    return ResolveEnv(ctx, args)
 }
 ```
 
-`SoleEnv()` returns `(env, true)` only when `Allowed` has exactly one entry that isn't `*`.
-`IsLegacyWildcard()` returns true when `Allowed` is exactly `["*"]`.
+`SoleEnv()` returns `(env, true)` only when `Allowed` has exactly one entry.
 
 ---
 
@@ -313,7 +292,7 @@ UPDATE users SET allowed_environments = '["*"]'
 }
 ```
 
-For single-env: `scope_mode: "single"`, `scope_warning: null`. For legacy `["*"]`: `scope_mode: "legacy_wildcard"`, `scope_warning: "this token uses the deprecated wildcard scope; missing env args fall back to <default>"`.
+For single-env: `scope_mode: "single"`, `scope_warning: null`. For an empty scope: `scope_mode: "denied"`.
 
 **Tests:** user_store round-trip, envscope helpers, server-side ctx attachment.
 
@@ -528,7 +507,7 @@ if err != nil {
 params.Environment = env
 ```
 
-Other write tools (`HandleHealthcheckCreate`, `HandleConnectorCreate`, `errors.resolve`, `errors.ignore`) use `ResolveEnv` (with backward-compat fallback for legacy `["*"]` tokens). For `errors.resolve`/`ignore`, accept `environment` to disambiguate which env's group to act on (PK is now composite).
+Other write tools (`HandleHealthcheckCreate`, `HandleConnectorCreate`, `errors.resolve`, `errors.ignore`) use `ResolveEnv`. For `errors.resolve`/`ignore`, accept `environment` to disambiguate which env's group to act on (PK is now composite).
 
 #### 3d. Connector scope checks
 
@@ -619,7 +598,7 @@ POSTs `{"email":..., "password":..., "environments":["staging","production"]}` t
 
 `HandleAdminUsers`, `HandleAdminAudit`, `HandleAdminUpdateRetention`: **do not** call `ResolveEnv`. They operate globally regardless of the caller's scope. Add a comment in each handler explaining why (so future contributors don't add scope-checks "for consistency" and break this).
 
-**Tests:** for each tool: scope=`["prod"]` filters to prod; scope=`["staging","prod"]` requires `environment=` arg; scope=`["*"]` falls back to default with warning (legacy compat); denied env returns clear error. Watch metrics tests: `Measure` only counts logs for specified env. Connector mismatch tests. Notifier payload includes env.
+**Tests:** for each tool: scope=`["prod"]` filters to prod; scope=`["staging","prod"]` requires `environment=` arg; a `["*"]` scope grants nothing; denied env returns clear error. Watch metrics tests: `Measure` only counts logs for specified env. Connector mismatch tests. Notifier payload includes env.
 
 **Done when:** every read scopes; every write requires/auto-fills env; watcher evaluates per-env; CLI has `--env`; connect script lets you pick scope; admin tools work cross-env.
 
@@ -666,7 +645,7 @@ This is a future PR, not v1.
 1. **Ship PR 1.** Existing users keep working (backfilled to `["*"]`); admin can grant env-scoped tokens to new users; agent surfaces scope via `setup status`.
 2. **Ship PR 2.** Schema completes; SQLite backfill runs; `error_groups` PK changes; FKs rebuilt; deep-capture children gain env. Reads/writes still env-blind.
 3. **Run `opentrace migrate rebuild-logs`** once on each deployment that has pre-env log data. Until run, engine read-path treats `env=''` rows as wildcard-matching (no data hidden).
-4. **Ship PR 3.** Filtering activates everywhere. Watch notifier payloads gain env. Behavior changes: a `["staging"]` token now sees only staging data. Legacy `["*"]` tokens get backward-compat fallback with deprecation warnings.
+4. **Ship PR 3.** Filtering activates everywhere. Watch notifier payloads gain env. Behavior changes: a `["staging"]` token now sees only staging data. (Pre-multi-env `["*"]` tokens are rewritten to explicit scopes by migration 000008.)
 
 ### Rollback
 
@@ -677,7 +656,7 @@ This is a future PR, not v1.
 ### Release notes (write these when shipping)
 
 - **Breaking schema change:** `error_groups` rows are now keyed by `(fingerprint, environment)`. Same crash in two envs produces two distinct rows. Existing rows migrate 1:1 (no data loss).
-- **Backward compatibility:** existing tokens are auto-set to `["*"]`. Reads behave identically. Writes from `["*"]` tokens auto-fill env from `OPENTRACE_DEFAULT_ENV` with a deprecation warning. Migrate to scoped tokens within 3 releases.
+- **Token scopes:** every token lists its environments explicitly. Migration 000008 rewrites any `["*"]` scope to `["production"]` plus the envs it already listed.
 - **SDK requirement:** SDKs should send `env`. Current Ruby + Node SDKs already do. Legacy logs without `env` get stamped with `OPENTRACE_DEFAULT_ENV` at ingest.
 - **Backfill default:** historical rows with `environment=''` rename to `OPENTRACE_DEFAULT_ENV` (default `production`) on upgrade. Set this env var before running migrations if you need a different default.
 - **Required post-upgrade step:** run `opentrace migrate rebuild-logs` once to backfill log chunks. Until run, the engine treats unscoped legacy log rows as visible to all queries.
@@ -756,20 +735,14 @@ Agent:  [retries with environment: "production"]
         Watch created (id watch_a1b2c3, env: production).
 ```
 
-### Example 5: legacy `*` token (backward compat)
+### Example 5: `*` is not a scope
 
 ```
-You:    [from a token with allowed_environments=["*"] from before the migration]
-        Create a watch for error_rate > 1% on api.
-Agent:  [calls watches(action: "create", metric: "error_rate", ...)]
-        → ResolveEnvStrict: no env arg, scope is "*" → error
-          (watches NEVER use the legacy fallback)
+You:    [from /connect, answering the environments prompt with *]
+Server: 400 environments must be listed explicitly; "*" is not a valid environment
 
-        I can't create a watch with the wildcard token — pick an env.
-
-You:    prod
-Agent:  [retries] → ok, but server logs:
-        slog.Warn event=token_legacy_wildcard tool=watches action=create
+You:    staging,production
+Server: token scoped to ["staging","production"]
 ```
 
 ### Example 6: scope-denied error
@@ -796,7 +769,6 @@ Agent:  [calls errors(action: "list", environment: "production")]
 - **Per-env code intel risk scores.** Today's `code` tool aggregates across envs — defer.
 - **Multiple tokens per user.** If single-token-per-user becomes limiting (e.g. one CI token + one local-dev token), add an `mcp_tokens` table later.
 - **Session-bound active env.** Stateful "set active env per session" — fragile, deferred.
-- **Removing the legacy `["*"]` fallback.** Currently grandfathered through `ResolveEnv` with a warning; remove after 3 releases.
 
 ---
 
@@ -806,7 +778,7 @@ Agent:  [calls errors(action: "list", environment: "production")]
 [x] PR 1 — Token authorization model
     [x] migration: users.allowed_environments + backfill existing to ["*"]
     [x] User model + bun JSON marshaling
-    [x] envscope package: EnvScope, With/From/FromOK, SoleEnv, IsLegacyWildcard
+    [x] envscope package: EnvScope, With/From/FromOK, SoleEnv
     [x] wire scope into ctx (Serve + HTTP handler)
     [x] surface env_scope in setup status (Initialize meta deferred to PR 3)
     [x] tests
@@ -856,8 +828,8 @@ Agent:  [calls errors(action: "list", environment: "production")]
 [x] PR 3 — Read filter propagation + write handlers + watcher
     [x] engine.CountByLevel/CountByService accept env
     [x] adapter passes params.Environment through
-    [x] tools.ResolveEnv + ResolveEnvStrict helpers with legacy-wildcard
-        fallback behaviour + no-scope-attached test ergonomics
+    [x] tools.ResolveEnv + ResolveEnvStrict helpers + no-scope-attached
+        test ergonomics (the ["*"] fallback was later removed; see decision #4)
     [~] every read tool calls ResolveEnv → params.Environment — the
         pattern is in place on logs(search), errors(list),
         watches(status/investigate), healthchecks(list). Remaining
@@ -865,8 +837,8 @@ Agent:  [calls errors(action: "list", environment: "production")]
         database, servers) can adopt the same three-line pattern
         incrementally; each change is local to the handler.
     [x] every write tool that takes an env calls ResolveEnv —
-        watches(create) uses ResolveEnvStrict so legacy wildcards
-        must pick an env explicitly; healthchecks(create) and
+        watches(create) uses ResolveEnvStrict so it always gets one
+        concrete env; healthchecks(create) and
         connectors(create) use ResolveEnv (connectors accept "*"
         for shared infra, everything else goes through scope check)
     [~] errors.resolve/ignore accept environment — store gains

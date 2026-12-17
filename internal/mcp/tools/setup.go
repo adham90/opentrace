@@ -54,8 +54,6 @@ func scopeWarning(s envscope.EnvScope) string {
 		return "this token has no environment scope — data-access tools will reject calls"
 	case "multi":
 		return "token covers multiple environments; every tool call must specify environment=..."
-	case "legacy_wildcard":
-		return "this token uses the deprecated wildcard scope; missing env args fall back to the server default on writes"
 	default:
 		return ""
 	}

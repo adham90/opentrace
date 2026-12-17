@@ -161,18 +161,12 @@ func activityUserID(ctx context.Context) string {
 	return ""
 }
 
-// activityEnvironment returns the env scope the call ran under: the single env
-// for a pinned token, "*" for a wildcard token, and "" when unscoped.
+// activityEnvironment returns the env scope the call ran under: the token's
+// environments joined by commas, or "" when unscoped.
 func activityEnvironment(ctx context.Context) string {
 	scope, ok := envscope.FromOK(ctx)
 	if !ok {
 		return ""
-	}
-	if env, single := scope.SoleEnv(); single {
-		return env
-	}
-	if scope.AllowsAll() {
-		return envscope.WildcardEnv
 	}
 	return strings.Join(scope.Allowed, ",")
 }

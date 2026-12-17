@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 
@@ -23,7 +22,7 @@ func TestResolveEnv_ExplicitArg(t *testing.T) {
 	}{
 		{"in_scope_single", []string{"staging"}, "staging", "staging", ""},
 		{"in_scope_multi", []string{"staging", "production"}, "production", "production", ""},
-		{"wildcard_allows_anything", []string{"*"}, "qa", "qa", ""},
+		{"star_scope_is_not_a_wildcard", []string{"*"}, "qa", "", "not authorized"},
 		{"out_of_scope", []string{"staging"}, "production", "", "not authorized"},
 		{"empty_scope_with_arg", nil, "production", "", "not authorized"},
 	}
@@ -73,33 +72,6 @@ func TestResolveEnv_MultiEnvRequiresExplicit(t *testing.T) {
 	}
 }
 
-func TestResolveEnv_LegacyWildcardFallback(t *testing.T) {
-	t.Setenv("OPENTRACE_DEFAULT_ENV", "prod-us")
-
-	ctx := withScope("*")
-	got, err := ResolveEnv(ctx, map[string]any{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got != "prod-us" {
-		t.Errorf("got %q, want prod-us (legacy wildcard fallback)", got)
-	}
-}
-
-func TestResolveEnv_LegacyWildcardFallback_Default(t *testing.T) {
-	// Ensure no override is in scope for this test.
-	os.Unsetenv("OPENTRACE_DEFAULT_ENV")
-
-	ctx := withScope("*")
-	got, err := ResolveEnv(ctx, map[string]any{})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if got != "production" {
-		t.Errorf("got %q, want production (hardcoded default)", got)
-	}
-}
-
 func TestResolveEnv_EmptyScope(t *testing.T) {
 	ctx := withScope()
 	_, err := ResolveEnv(ctx, map[string]any{})
@@ -112,7 +84,7 @@ func TestResolveEnv_EmptyScope(t *testing.T) {
 }
 
 func TestResolveEnvStrict_RejectsWildcard(t *testing.T) {
-	ctx := withScope("*", "staging")
+	ctx := withScope("staging")
 	_, err := ResolveEnvStrict(ctx, map[string]any{"environment": "*"})
 	if err == nil {
 		t.Fatal("expected error when requesting environment=*")
@@ -122,18 +94,14 @@ func TestResolveEnvStrict_RejectsWildcard(t *testing.T) {
 	}
 }
 
-func TestResolveEnvStrict_NoLegacyFallback(t *testing.T) {
-	// Even when OPENTRACE_DEFAULT_ENV is set, legacy-wildcard tokens must
-	// pass environment explicitly to the strict resolver.
-	t.Setenv("OPENTRACE_DEFAULT_ENV", "production")
-
-	ctx := withScope("*")
+func TestResolveEnvStrict_MultiEnvRequiresExplicit(t *testing.T) {
+	ctx := withScope("staging", "production")
 	_, err := ResolveEnvStrict(ctx, map[string]any{})
 	if err == nil {
-		t.Fatal("expected ResolveEnvStrict to refuse legacy wildcard without explicit env")
+		t.Fatal("expected ResolveEnvStrict to refuse a multi-env scope without an explicit env")
 	}
-	if !strings.Contains(err.Error(), "does not accept the legacy wildcard") {
-		t.Errorf("err = %v, want 'does not accept the legacy wildcard'", err)
+	if !strings.Contains(err.Error(), "environment required") {
+		t.Errorf("err = %v, want 'environment required'", err)
 	}
 }
 

@@ -1128,7 +1128,6 @@ func TestMCPTokenAuth_AttachesEnvScope(t *testing.T) {
 	}{
 		{"single_env", []string{"staging"}, "single"},
 		{"multi_env", []string{"staging", "production"}, "multi"},
-		{"legacy_wildcard", []string{"*"}, "legacy_wildcard"},
 		{"empty_scope", []string{}, "denied"},
 	}
 

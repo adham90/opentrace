@@ -11,7 +11,6 @@ import (
 
 	"github.com/adham90/opentrace/internal/config"
 	"github.com/adham90/opentrace/internal/connector"
-	"github.com/adham90/opentrace/internal/mcp/envscope"
 	"github.com/adham90/opentrace/pkg/store"
 )
 
@@ -257,7 +256,7 @@ func HandleConnectorCreate(ctx context.Context, d ConnectorsDeps, args map[strin
 	// take the arg as-is (subject to scope) rather than forcing auto-fill.
 	// An explicit environment="*" marks the connector as shared across envs.
 	envArg := ArgString(args, "environment")
-	if envArg != envscope.WildcardEnv {
+	if envArg != store.SharedConnectorEnv {
 		resolved, err := ResolveEnv(ctx, args)
 		if err != nil {
 			return NewToolResultError(err.Error()), nil

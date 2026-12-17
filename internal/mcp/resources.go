@@ -34,16 +34,16 @@ var errNoEnvScope = errors.New("this token has no environment scope — ask an a
 
 // resourceEnvs returns the environments a resource read must be restricted to.
 //
-// A nil slice means "no filter": either no auth middleware ran (unit tests and
-// non-MCP callers, mirroring tools.ResolveEnv's fallback) or the token holds
-// the legacy wildcard scope. A non-empty slice means the query must be run
-// once per environment and the results merged. An empty scope is denied.
+// A nil slice means "no filter": no auth middleware ran (unit tests and
+// non-MCP callers, mirroring tools.ResolveEnv's fallback). A non-empty slice
+// means the query must be run once per environment and the results merged.
+// An empty scope is denied.
 //
 // Resources take no arguments, so unlike tools.ResolveEnv there is nothing to
 // validate against the scope — the scope itself is the filter.
 func resourceEnvs(ctx context.Context) ([]string, error) {
 	scope, attached := envscope.FromOK(ctx)
-	if !attached || scope.AllowsAll() {
+	if !attached {
 		return nil, nil
 	}
 	if scope.IsEmpty() {

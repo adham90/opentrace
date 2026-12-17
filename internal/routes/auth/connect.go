@@ -2,8 +2,10 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
@@ -111,6 +113,12 @@ func (h *handler) handleConnectCreateAdmin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	envs, err := normalizeEnvironments(req.Environments)
+	if err != nil {
+		server.WriteError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
 		server.WriteError(w, http.StatusInternalServerError, "failed to hash password")
@@ -124,11 +132,6 @@ func (h *handler) handleConnectCreateAdmin(w http.ResponseWriter, r *http.Reques
 	}
 
 	displayName := strings.Split(req.Email, "@")[0]
-
-	envs := req.Environments
-	if len(envs) == 0 {
-		envs = []string{"production"}
-	}
 
 	user, err := h.userStore.Create(ctx, store.CreateUserParams{
 		Email:               req.Email,
@@ -159,6 +162,31 @@ func (h *handler) handleConnectCreateAdmin(w http.ResponseWriter, r *http.Reques
 	})
 }
 
+// defaultEnvironment is the scope a new admin gets when none is requested.
+const defaultEnvironment = "production"
+
+// normalizeEnvironments trims and de-duplicates the requested token scope.
+// Every entry must name a concrete environment: "*" is rejected because a
+// token's scope lists its environments explicitly. An empty request yields
+// the default scope.
+func normalizeEnvironments(requested []string) ([]string, error) {
+	envs := make([]string, 0, len(requested))
+	for _, env := range requested {
+		env = strings.TrimSpace(env)
+		if env == "" || slices.Contains(envs, env) {
+			continue
+		}
+		if env == store.SharedConnectorEnv {
+			return nil, errors.New(`environments must be listed explicitly; "*" is not a valid environment`)
+		}
+		envs = append(envs, env)
+	}
+	if len(envs) == 0 {
+		envs = []string{defaultEnvironment}
+	}
+	return envs, nil
+}
+
 // scopeMode mirrors envscope.EnvScope.Mode but stays in the auth package so
 // it can shape the connect response without introducing a dependency on
 // internal/mcp from the auth routes.
@@ -166,8 +194,6 @@ func scopeMode(envs []string) string {
 	switch {
 	case len(envs) == 0:
 		return "denied"
-	case len(envs) == 1 && envs[0] == "*":
-		return "legacy_wildcard"
 	case len(envs) == 1:
 		return "single"
 	default:
