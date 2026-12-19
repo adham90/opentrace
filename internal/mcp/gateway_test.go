@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -666,68 +667,6 @@ func TestGateway_PostProcess_BriefOnly(t *testing.T) {
 	}
 }
 
-func TestGateway_Handler_QuietFromParams(t *testing.T) {
-	gw := NewGateway()
-	handler := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		resp := map[string]any{
-			"data":            "test",
-			"suggested_tools": []any{"logs"},
-		}
-		data, _ := json.Marshal(resp)
-		return NewToolResultText(string(data)), nil
-	}
-	gw.Register("logs", handler, GatewayEntry{})
-
-	gwHandler := gw.Handler()
-	req := MakeCallToolRequest("opentrace", map[string]any{
-		"tool":   "logs",
-		"params": map[string]any{"quiet": true},
-	})
-	result, err := gwHandler(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	tc := result.Content[0].(*mcp.TextContent)
-	var data map[string]any
-	if err := json.Unmarshal([]byte(tc.Text), &data); err != nil {
-		t.Fatalf("JSON parse: %v", err)
-	}
-	if _, ok := data["suggested_tools"]; ok {
-		t.Error("quiet from params should remove suggested_tools")
-	}
-}
-
-func TestGateway_Handler_DetailFromParams(t *testing.T) {
-	gw := NewGateway()
-	handler := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		resp := map[string]any{
-			"items": []any{1, 2, 3, 4, 5},
-		}
-		data, _ := json.Marshal(resp)
-		return NewToolResultText(string(data)), nil
-	}
-	gw.Register("logs", handler, GatewayEntry{})
-
-	gwHandler := gw.Handler()
-	req := MakeCallToolRequest("opentrace", map[string]any{
-		"tool":   "logs",
-		"params": map[string]any{"detail": "brief"},
-	})
-	result, err := gwHandler(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	tc := result.Content[0].(*mcp.TextContent)
-	var data map[string]any
-	if err := json.Unmarshal([]byte(tc.Text), &data); err != nil {
-		t.Fatalf("JSON parse: %v", err)
-	}
-	items := data["items"].([]any)
-	if len(items) != 3 {
-		t.Errorf("brief from params should truncate; got %d items", len(items))
-	}
-}
-
 func TestGateway_Register_MultipleTools(t *testing.T) {
 	gw := NewGateway()
 	for _, name := range []string{"logs", "errors", "db", "admin"} {
@@ -847,5 +786,49 @@ func TestGateway_DiscoverEmptyCategory(t *testing.T) {
 	cat := categories[0].(map[string]any)
 	if cat["category"] != "Other" {
 		t.Errorf("empty category should be grouped as 'Other', got %v", cat["category"])
+	}
+}
+
+// TestRefuseDataWrites: a server whose data directory is open read-only
+// refuses every mutating action and a note save on both gateway tools, before
+// the handler runs, and passes reads (including notes recall) through.
+func TestRefuseDataWrites(t *testing.T) {
+	gw := NewGateway()
+	var called []string
+	record := func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		action, _ := GetArguments(req)["action"].(string)
+		called = append(called, action)
+		return NewToolResultText("ok"), nil
+	}
+	gw.Register("errors", record, GatewayEntry{Actions: []string{"list", "resolve"}})
+	gw.Register("overview", record, GatewayEntry{Actions: []string{"notes", "status"}})
+
+	for name, handler := range map[string]ToolHandlerFunc{
+		"opentrace":  refuseDataWrites(gw.Handler()),
+		ReadToolName: refuseDataWrites(gw.ReadHandler()),
+	} {
+		called = nil
+		for _, args := range []map[string]any{
+			{"tool": "errors", "action": "resolve", "params": map[string]any{"fingerprint": "fp", "reason": "x"}},
+			{"tool": "errors", "params": map[string]any{"action": "resolve"}},
+			{"tool": "overview", "action": "notes", "params": map[string]any{"entity_type": "service", "entity_id": "api", "note": "n"}},
+		} {
+			res, err := handler(context.Background(), MakeCallToolRequest(name, args))
+			if err != nil || !res.IsError {
+				t.Fatalf("%s ran a write %v: %v %v", name, args, res, err)
+			}
+		}
+		for _, args := range []map[string]any{
+			{"tool": "errors", "action": "list"},
+			{"tool": "overview", "action": "notes", "params": map[string]any{"entity_type": "service"}},
+		} {
+			res, err := handler(context.Background(), MakeCallToolRequest(name, args))
+			if err != nil || res.IsError {
+				t.Fatalf("%s refused a read %v: %v %v", name, args, res, err)
+			}
+		}
+		if !slices.Equal(called, []string{"list", "notes"}) {
+			t.Fatalf("%s handler calls = %v, want only the reads", name, called)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -16,6 +17,11 @@ type walSource struct {
 	path     string
 	skipRows int   // rows at the head of the file that are already in chunks
 	offset   int64 // byte offset of row skipRows
+	// file, when set, is an open handle on the WAL that is read instead of
+	// path: a reader store pins the owner's WAL so a rotation or seal cannot
+	// pull it out from under a query (see reader.go). It is read by offset
+	// only and never closed by the query.
+	file *os.File
 }
 
 // queryView returns the two halves of the searchable world for a time range,
@@ -27,7 +33,16 @@ type walSource struct {
 // Both halves are taken under pendingMu, which rotation, progressive sealing
 // and seal registration also hold, so a row is never missing from both halves
 // (the old "seal blackout") nor present in both (double counting).
-func (s *Store) queryView(start, end time.Time) ([]*LoadedSegment, []walSource) {
+//
+// Only a reader store can fail: see readerState.refresh.
+func (s *Store) queryView(start, end time.Time) ([]*LoadedSegment, []walSource, error) {
+	if s.reader != nil {
+		view, srcs, err := s.readerView()
+		if err != nil {
+			return nil, nil, err
+		}
+		return view.SegmentsInRange(start, end), srcs, nil
+	}
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	segs := s.segments.SegmentsInRange(start, end)
@@ -39,12 +54,18 @@ func (s *Store) queryView(start, end time.Time) ([]*LoadedSegment, []walSource) 
 			segs = append(segs, ls.view)
 		}
 	}
-	return segs, s.walPathsLocked()
+	return segs, s.walPathsLocked(), nil
 }
 
 // walPaths returns every WAL source a query must scan. Caller must not hold
 // pendingMu.
 func (s *Store) walPaths() []walSource {
+	if s.reader != nil {
+		// A refresh error concerns sealed segments only; the WAL sources are
+		// complete regardless.
+		_, srcs, _ := s.readerView()
+		return srcs
+	}
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
 	return s.walPathsLocked()

@@ -21,21 +21,21 @@ const (
 //   - []string{}            — no scope granted; all env-scoped tool calls deny.
 //   - []string{"production"} — single-env scope; ResolveEnv auto-fills.
 //   - []string{"staging", "production"} — multi-env; explicit env arg required.
-//   - []string{"*"}          — legacy wildcard; all envs, with deprecation fallback
-//                              on writes (see internal/mcp/envscope.go).
+//
+// There is no wildcard: "*" grants nothing (see internal/mcp/envscope).
 type User struct {
-	bun.BaseModel        `bun:"table:users" json:"-"`
-	ID                   string    `bun:"id,pk" json:"id"`
-	Email                string    `bun:"email" json:"email"`
-	PasswordHash         string    `bun:"password_hash" json:"-"`
-	DisplayName          string    `bun:"display_name" json:"display_name"`
-	Role                 UserRole  `bun:"role" json:"role"`
-	MCPEnabled           bool      `bun:"mcp_enabled" json:"mcp_enabled"`
-	MCPToken             *string   `bun:"mcp_token" json:"mcp_token,omitempty"`
-	IsActive             bool      `bun:"is_active" json:"is_active"`
-	AllowedEnvironments  []string  `bun:"-" json:"allowed_environments"`
-	CreatedAt            time.Time `bun:"created_at" json:"created_at"`
-	UpdatedAt            time.Time `bun:"updated_at" json:"updated_at"`
+	bun.BaseModel       `bun:"table:users" json:"-"`
+	ID                  string    `bun:"id,pk" json:"id"`
+	Email               string    `bun:"email" json:"email"`
+	PasswordHash        string    `bun:"password_hash" json:"-"`
+	DisplayName         string    `bun:"display_name" json:"display_name"`
+	Role                UserRole  `bun:"role" json:"role"`
+	MCPEnabled          bool      `bun:"mcp_enabled" json:"mcp_enabled"`
+	MCPToken            *string   `bun:"mcp_token" json:"mcp_token,omitempty"`
+	IsActive            bool      `bun:"is_active" json:"is_active"`
+	AllowedEnvironments []string  `bun:"-" json:"allowed_environments"`
+	CreatedAt           time.Time `bun:"created_at" json:"created_at"`
+	UpdatedAt           time.Time `bun:"updated_at" json:"updated_at"`
 }
 
 // CreateUserParams defines the input for creating a user.

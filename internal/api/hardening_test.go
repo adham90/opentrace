@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -342,157 +341,12 @@ func TestMetricPath_UsesRoutePattern(t *testing.T) {
 	}
 }
 
-// TestMetricPath_NoChiContextFallsBack keeps non-chi handlers (the SSE mux)
-// labelled with the normalized path.
+// TestMetricPath_NoChiContextFallsBack keeps handlers reached without a chi
+// route context labelled with the normalized path.
 func TestMetricPath_NoChiContextFallsBack(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/mcp-sse", nil)
-	if got := metricPath(req); got != "/mcp-sse" {
-		t.Fatalf("expected /mcp-sse, got %q", got)
-	}
-}
-
-// ---------- SSE init gate ----------
-
-// TestSSEInitGate_ConcurrentInitializeNoPanic reproduces the double-close
-// panic: before the sync.Once fix, concurrent initialize POSTs for one session
-// could both close initDone ("close of closed channel").
-func TestSSEInitGate_ConcurrentInitializeNoPanic(t *testing.T) {
-	g := newSSEInitGate()
-	defer g.Stop()
-
-	for round := 0; round < 200; round++ {
-		sessionID := fmt.Sprintf("SID-%d", round)
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		for i := 0; i < 8; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				g.markInitialized(sessionID)
-			}()
-		}
-		close(start)
-		wg.Wait()
-	}
-}
-
-// TestSSEInitGate_LargeBodyNotTruncated proves POST bodies bigger than the
-// method-probe buffer survive the gate intact.
-func TestSSEInitGate_LargeBodyNotTruncated(t *testing.T) {
-	g := newSSEInitGate()
-	defer g.Stop()
-
-	var gotLen int
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		b, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Errorf("read body: %v", err)
-		}
-		gotLen = len(b)
-		w.WriteHeader(http.StatusAccepted)
-	})
-
-	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pad":"` +
-		strings.Repeat("x", 3*maxGateBody) + `"}}`
-
-	srv := httptest.NewServer(g.wrap(inner))
-	defer srv.Close()
-
-	resp, err := http.Post(srv.URL+"/mcp-sse?sessionid=BIG", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("POST: %v", err)
-	}
-	resp.Body.Close()
-
-	if gotLen != len(body) {
-		t.Fatalf("body truncated: forwarded %d of %d bytes", gotLen, len(body))
-	}
-}
-
-// TestProbeMethod_TruncatedPrefix proves the method is still recognised when
-// only the first maxGateBody bytes of a big body are available — otherwise
-// every large request would be classified as unknown and wait out the gate.
-func TestProbeMethod_TruncatedPrefix(t *testing.T) {
-	full := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"pad":"` +
-		strings.Repeat("y", 4*maxGateBody) + `"}}`
-	if got := probeMethod([]byte(full[:maxGateBody])); got != "tools/call" {
-		t.Fatalf("probeMethod on truncated prefix = %q, want tools/call", got)
-	}
-	if got := probeMethod([]byte(`{"params":{"a":[1,2,{"b":3}]},"method":"initialize"}`)); got != "initialize" {
-		t.Fatalf("probeMethod with a nested leading object = %q", got)
-	}
-	if got := probeMethod([]byte("not json")); got != "" {
-		t.Fatalf("probeMethod on garbage = %q, want empty", got)
-	}
-}
-
-// TestSSEInitGate_LargeInitializeNotGated proves a >64KB initialize is
-// recognised as initialize (and so is neither delayed nor mis-gated).
-func TestSSEInitGate_LargeInitializeNotGated(t *testing.T) {
-	g := newSSEInitGate()
-	defer g.Stop()
-
-	srv := httptest.NewServer(g.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
-		w.WriteHeader(http.StatusAccepted)
-	})))
-	defer srv.Close()
-
-	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"pad":"` +
-		strings.Repeat("z", 3*maxGateBody) + `"}}`
-
-	start := time.Now()
-	resp, err := http.Post(srv.URL+"/mcp-sse?sessionid=BIGINIT", "application/json", strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("POST: %v", err)
-	}
-	resp.Body.Close()
-	if dt := time.Since(start); dt > initWaitTimeout/2 {
-		t.Fatalf("large initialize was gated: took %v", dt)
-	}
-}
-
-// TestSSEInitGate_StopEndsSweepLoop proves the sweep goroutine is stoppable.
-func TestSSEInitGate_StopEndsSweepLoop(t *testing.T) {
-	g := newSSEInitGate()
-	g.Stop()
-	g.Stop() // idempotent
-	select {
-	case <-g.done:
-	default:
-		t.Fatal("done channel not closed by Stop")
-	}
-}
-
-// TestSSEInitGate_SessionBoundToUser proves a leaked sessionid cannot be
-// replayed by a different authenticated user.
-func TestSSEInitGate_SessionBoundToUser(t *testing.T) {
-	g := newSSEInitGate()
-	defer g.Stop()
-
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusAccepted)
-	})
-	h := g.wrap(inner)
-
-	post := func(userID string) int {
-		req := httptest.NewRequest(http.MethodPost, "/mcp-sse?sessionid=SHARED",
-			strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize"}`))
-		req = req.WithContext(srvpkg.WithUser(req.Context(), &store.User{ID: userID}))
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec.Code
-	}
-
-	if code := post("owner"); code != http.StatusAccepted {
-		t.Fatalf("owner request rejected: %d", code)
-	}
-	if code := post("owner"); code != http.StatusAccepted {
-		t.Fatalf("owner second request rejected: %d", code)
-	}
-	if code := post("intruder"); code != http.StatusForbidden {
-		t.Fatalf("expected 403 for a different user on the same session, got %d", code)
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	if got := metricPath(req); got != "/healthz" {
+		t.Fatalf("expected /healthz, got %q", got)
 	}
 }
 
@@ -503,8 +357,8 @@ func TestIsMCPPath_ExactStreamablePath(t *testing.T) {
 		"/mcp":          true,
 		"/mcp/":         true,
 		"/mcp/anything": true,
-		"/mcp-sse":      true,
-		"/mcp-sse/x":    true,
+		"/mcp-sse":      false,
+		"/mcp-sse/x":    false,
 		"/api/logs":     false,
 		"/mcpfoo":       false,
 	}

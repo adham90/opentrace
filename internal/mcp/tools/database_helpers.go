@@ -8,6 +8,7 @@ import (
 
 	"github.com/adham90/opentrace/internal/connector"
 	"github.com/adham90/opentrace/internal/mcp/envscope"
+	"github.com/adham90/opentrace/pkg/store"
 )
 
 // ---------------------------------------------------------------------------
@@ -44,7 +45,7 @@ func enforceConnectorEnvScope(ctx context.Context, ds connector.DataSource) *Cal
 		return nil
 	}
 	env := es.Environment()
-	if env == "" || env == envscope.WildcardEnv {
+	if env == "" || env == store.SharedConnectorEnv {
 		return nil
 	}
 	scope, attached := envscope.FromOK(ctx)

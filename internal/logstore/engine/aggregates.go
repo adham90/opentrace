@@ -39,7 +39,10 @@ type ServiceCount struct {
 func (s *Store) CountByLevel(start, end time.Time, service, environment string) (map[string]int, error) {
 	counts := make(map[string]int)
 
-	segs, walPaths := s.queryView(start, end)
+	segs, walPaths, err := s.queryView(start, end)
+	if err != nil {
+		return nil, err
+	}
 	for _, seg := range segs {
 		if service == "" && environment == "" && segmentFullyInRange(seg.Hour, start, end) {
 			for level, count := range seg.Meta.Counts.ByLevel {
@@ -102,7 +105,10 @@ func (s *Store) CountByServiceDetailed(start, end time.Time, environment string)
 		counts[svc] = c
 	}
 
-	segs, walPaths := s.queryView(start, end)
+	segs, walPaths, err := s.queryView(start, end)
+	if err != nil {
+		return nil, err
+	}
 	for _, seg := range segs {
 		if environment == "" && segmentFullyInRange(seg.Hour, start, end) && seg.Meta.Counts.ByServiceError != nil {
 			for svc, count := range seg.Meta.Counts.ByService {

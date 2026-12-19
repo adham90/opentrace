@@ -28,7 +28,7 @@ const (
 	captureScanLogs = 2000
 	// captureMaxResults caps rows returned by a cross-log search.
 	captureMaxResults = 100
-	// captureDefaultWindow is the lookback when no `since` (or legacy `last`) is supplied.
+	// captureDefaultWindow is the lookback when no `since` is supplied.
 	captureDefaultWindow = 24 * time.Hour
 )
 
@@ -251,7 +251,7 @@ func scanCaptures(ctx context.Context, deps DeepCaptureDeps, args map[string]any
 	if err != nil {
 		return nil, err
 	}
-	since := ParseSinceOr(captureWindowArg(args), captureDefaultWindow)
+	since := ParseSinceOr(ArgString(args, "since"), captureDefaultWindow)
 	entries, err := deps.LogStore.Search(ctx, store.LogSearchParams{
 		Environment: env,
 		Start:       &since,
@@ -332,7 +332,7 @@ func handleSearchAudit(ctx context.Context, deps DeepCaptureDeps, args map[strin
 	// `action` is the tool's own dispatch key, so the audit action filter is
 	// read from audit_action to avoid colliding with it.
 	auditAction := ArgString(args, "audit_action")
-	window := captureWindowArg(args)
+	window := ArgString(args, "since")
 	if actorID == "" && auditAction == "" && window == "" {
 		return NewToolResultError("at least one filter is required: actor_id, audit_action, or since"), nil
 	}
@@ -360,7 +360,7 @@ func handleSearchSQL(ctx context.Context, deps DeepCaptureDeps, args map[string]
 	fingerprint := ArgString(args, "fingerprint")
 	tableName := ArgString(args, "table_name")
 	minDurationMs := ArgFloat(args, "min_duration_ms", 0)
-	window := captureWindowArg(args)
+	window := ArgString(args, "since")
 	if fingerprint == "" && tableName == "" && minDurationMs == 0 && window == "" {
 		return NewToolResultError("at least one filter is required: fingerprint, table_name, min_duration_ms, or since"), nil
 	}
@@ -385,18 +385,9 @@ func handleSearchSQL(ctx context.Context, deps DeepCaptureDeps, args map[string]
 	return JSONResult(map[string]any{"total": len(queries), "queries": queries})
 }
 
-// captureWindowArg returns the caller's time window: "since", as every other
-// tool spells it, or the older "last" this tool used to take.
-func captureWindowArg(args map[string]any) string {
-	if v := ArgString(args, "since"); v != "" {
-		return v
-	}
-	return ArgString(args, "last")
-}
-
 // handleRecentEmails returns emails sent across a time window.
 func handleRecentEmails(ctx context.Context, deps DeepCaptureDeps, args map[string]any) (*CallToolResult, error) {
-	if captureWindowArg(args) == "" {
+	if ArgString(args, "since") == "" {
 		return NewToolResultError("log_id or since is required"), nil
 	}
 	emails, err := scanCaptures(ctx, deps, args, "email", captureMaxResults, func(map[string]any) bool { return true })

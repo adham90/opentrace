@@ -97,7 +97,7 @@ func wrapWithActivityLog(deps Deps, toolName string, handler ToolHandlerFunc) To
 		// Attribution: who called, on which session, for which env. All three
 		// are available from the authenticated ctx / request and the audit
 		// surfaces are useless without them.
-		sessionID := activitySessionID(ctx, request)
+		sessionID := activitySessionID(ctx)
 
 		// Log via bounded activity logger to avoid unbounded goroutine growth.
 		if deps.ActivityLogger != nil {
@@ -134,17 +134,12 @@ func ActivitySessionFromContext(ctx context.Context) (string, bool) {
 	return id, ok && id != ""
 }
 
-// activitySessionID resolves an activity row's session: the transport-supplied
-// identity first, then the SDK session id (the legacy SSE transport), then
-// defaultSessionID for sessionless calls (stdio, internal dispatch).
-func activitySessionID(ctx context.Context, request *mcp.CallToolRequest) string {
+// activitySessionID resolves an activity row's session: the identity the HTTP
+// transport supplied, or defaultSessionID for sessionless calls (stdio,
+// internal dispatch).
+func activitySessionID(ctx context.Context) string {
 	if id, ok := ActivitySessionFromContext(ctx); ok {
 		return id
-	}
-	if request != nil && request.Session != nil {
-		if id := request.Session.ID(); id != "" {
-			return id
-		}
 	}
 	return defaultSessionID
 }
@@ -166,18 +161,12 @@ func activityUserID(ctx context.Context) string {
 	return ""
 }
 
-// activityEnvironment returns the env scope the call ran under: the single env
-// for a pinned token, "*" for a wildcard token, and "" when unscoped.
+// activityEnvironment returns the env scope the call ran under: the token's
+// environments joined by commas, or "" when unscoped.
 func activityEnvironment(ctx context.Context) string {
 	scope, ok := envscope.FromOK(ctx)
 	if !ok {
 		return ""
-	}
-	if env, single := scope.SoleEnv(); single {
-		return env
-	}
-	if scope.AllowsAll() {
-		return envscope.WildcardEnv
 	}
 	return strings.Join(scope.Allowed, ",")
 }
@@ -196,7 +185,7 @@ func wrapHandler(deps Deps, toolName string, handler ToolHandlerFunc) ToolHandle
 }
 
 // ---------------------------------------------------------------------------
-// Legacy helpers (still needed for dynamic connector tools)
+// Dynamic connector tools
 // ---------------------------------------------------------------------------
 
 // convertTool maps a connector.Tool to an mcp.Tool with the appropriate

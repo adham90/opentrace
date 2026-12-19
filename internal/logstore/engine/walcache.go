@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -41,8 +42,11 @@ type walCache struct {
 }
 
 type walCacheFile struct {
-	f      *os.File
-	offset int64 // bytes of f already parsed into entries
+	f *os.File
+	// borrowed marks f as a reader store's pinned handle (walSource.file):
+	// the cache reads it but does not own it, and never closes it.
+	borrowed bool
+	offset   int64 // bytes of f already parsed into entries
 	// baseRows is the WAL position of entries[0]. Rows before it have been
 	// written out as chunks by a progressive seal and are dropped from the
 	// cache; the file still holds them.
@@ -89,7 +93,7 @@ func (c *walCache) forEach(src walSource, fn func(e *chunk.Entry) bool) {
 		}
 		return
 	}
-	streamWALFile(src.path, src.offset, fn)
+	streamWALFile(src, fn)
 }
 
 // cached returns the cached parse of a WAL and the row position of its first
@@ -105,16 +109,20 @@ func (c *walCache) cached(src walSource) ([]chunk.Entry, int, bool) {
 
 	path := src.path
 	cf := c.files[path]
-	if cf != nil && !cf.sameFileAs(path) {
+	if cf != nil && !cf.matches(src) {
 		c.removeLocked(path)
 		cf = nil
 	}
 	if cf == nil {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, 0, false
+		f, borrowed := src.file, true
+		if f == nil {
+			var err error
+			if f, err = os.Open(path); err != nil {
+				return nil, 0, false
+			}
+			borrowed = false
 		}
-		cf = &walCacheFile{f: f, offset: src.offset, baseRows: src.skipRows}
+		cf = &walCacheFile{f: f, borrowed: borrowed, offset: src.offset, baseRows: src.skipRows}
 		c.files[path] = cf
 		c.evictDeletedLocked(path)
 	}
@@ -141,11 +149,9 @@ func (c *walCache) cached(src walSource) ([]chunk.Entry, int, bool) {
 	// is several times larger), so the check has to happen while parsing:
 	// parsing the whole file first meant every query over a busy hour
 	// materialized hundreds of MB just to find out it would not be kept.
-	if _, err := cf.f.Seek(cf.offset, io.SeekStart); err != nil {
-		c.removeLocked(path)
-		return nil, 0, false
-	}
-	sc := wal.NewScanner(bufio.NewReaderSize(cf.f, walReadBufferBytes))
+	// Read by offset rather than seeking: a pinned handle is shared with
+	// queries streaming the same file.
+	sc := wal.NewScanner(bufio.NewReaderSize(io.NewSectionReader(cf.f, cf.offset, math.MaxInt64-cf.offset), walReadBufferBytes))
 	for {
 		var e chunk.Entry
 		if !sc.Next(&e) {
@@ -212,19 +218,18 @@ func (c *walCache) dropOverBudgetLocked(cf *walCacheFile) {
 // streamWALFile walks a WAL a record at a time, reusing one entry. Scanner
 // copies every string and body into the destination (see its doc), so the reuse
 // is safe as long as the callback does not retain the pointer.
-func streamWALFile(path string, offset int64, fn func(e *chunk.Entry) bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	if offset > 0 {
-		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+func streamWALFile(src walSource, fn func(e *chunk.Entry) bool) {
+	path, f := src.path, src.file
+	if f == nil {
+		var err error
+		if f, err = os.Open(path); err != nil {
 			return
 		}
+		defer f.Close()
 	}
+	r := io.NewSectionReader(f, src.offset, math.MaxInt64-src.offset)
 
-	sc := wal.NewScanner(bufio.NewReaderSize(f, walReadBufferBytes))
+	sc := wal.NewScanner(bufio.NewReaderSize(r, walReadBufferBytes))
 	var e chunk.Entry
 	n := 0
 	for sc.Next(&e) {
@@ -279,6 +284,19 @@ func (c *walCache) evictDeletedLocked(keep string) {
 	}
 }
 
+// matches reports whether this cache entry still describes src's file: the
+// same pinned handle, or for an unpinned source the file path still names.
+func (cf *walCacheFile) matches(src walSource) bool {
+	if src.file == nil {
+		return !cf.borrowed && cf.sameFileAs(src.path)
+	}
+	if cf.f != src.file {
+		return false
+	}
+	fi, err := cf.f.Stat()
+	return err == nil && fi.Size() >= cf.offset
+}
+
 // sameFileAs reports whether path still names the file this cache entry holds
 // open.
 func (cf *walCacheFile) sameFileAs(path string) bool {
@@ -302,10 +320,10 @@ func (cf *walCacheFile) sameFileAs(path string) bool {
 }
 
 func (cf *walCacheFile) close() {
-	if cf.f != nil {
+	if cf.f != nil && !cf.borrowed {
 		cf.f.Close()
-		cf.f = nil
 	}
+	cf.f = nil
 	cf.entries = nil
 }
 

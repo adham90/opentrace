@@ -37,7 +37,6 @@ type LogMCPActivityParams struct {
 	StepIndex              int    // step number within the investigation session
 	WasSuggested           bool   // whether this tool was in the previous suggested_tools
 	SuggestionRank         int    // rank in the suggestion list (0 if not suggested)
-	FollowedBy             string // tool name that followed this one (unused in INSERT, kept for compat)
 	PreviousStepIndex      int    // step index of the previous tool (for updating followed_by)
 }
 

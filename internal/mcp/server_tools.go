@@ -318,7 +318,7 @@ func registerReadOnlyTools(gw *Gateway, deps Deps, isAdmin bool, b *CatalogBuild
 		})),
 		GatewayEntry{
 			Description: "Onboarding assistant: check status, detect framework, get SDK guide, verify data flow",
-			Actions:     []string{"status", "detect", "guide", "verify"},
+			Actions:     []string{"status", "detect", "guide", "db_guide", "verify"},
 			Category:    "Setup",
 			Access:      "read",
 			ReadOnly:    true,
@@ -371,7 +371,7 @@ func registerWriteTools(gw *Gateway, deps Deps, b *CatalogBuilder) {
 		}
 	}
 
-	// --- admin (settings, users, audit — no notes/session_summary, those are in overview for all users) ---
+	// --- admin (settings, users, audit, retention, activity, notifications; notes live in overview) ---
 	gw.Register("admin",
 		wrapHandler(deps, "admin", tools.AdminHandler(tools.AdminDeps{
 			SettingsStore:    deps.SettingsStore,
@@ -381,14 +381,14 @@ func registerWriteTools(gw *Gateway, deps Deps, b *CatalogBuilder) {
 			Registry:         deps.Registry,
 		})),
 		GatewayEntry{
-			Description: "Admin operations: settings, users, audit, retention",
-			Actions:     []string{"update_retention", "users", "update_role", "toggle_active", "delete_user", "audit"},
+			Description: "Admin operations: settings, users, audit, retention, connector activity, notification channels",
+			Actions:     slices.Clone(tools.AdminActions),
 			Category:    "Admin",
 			Access:      "admin",
 			ReadOnly:    false,
 			Destructive: true,
 		})
-	b.Add("admin", "Admin operations: settings, users, audit, notes, retention, activity, session_summary", "Admin", "admin", "")
+	b.Add("admin", "Admin operations: settings, users, audit, retention, connector activity, notification channels", "Admin", "admin", "")
 }
 
 // criticalPaths returns the configured money-path patterns, or nil when there

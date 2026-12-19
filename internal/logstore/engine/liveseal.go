@@ -68,6 +68,9 @@ func (s *Store) SealLiveChunks() error {
 // whatever arrived while it ran, and a busy hour would end up in twice as many
 // chunks as a regular seal makes.
 func (s *Store) sealLive(fullOnly bool) error {
+	if s.reader != nil {
+		return ErrReadOnly
+	}
 	s.sealMu.Lock()
 	defer s.sealMu.Unlock()
 
@@ -89,17 +92,22 @@ func (s *Store) sealLive(fullOnly bool) error {
 	if count <= ls.rows {
 		return nil
 	}
+	avail := count - ls.rows
 	if fullOnly {
-		return s.extendLive(ls, size, s.opts.LiveSealEntries, true)
+		return s.extendLive(ls, size, avail, s.opts.LiveSealEntries, true)
 	}
-	return s.extendLive(ls, size, s.opts.SealChunkEntries, false)
+	return s.extendLive(ls, size, avail, s.opts.SealChunkEntries, false)
 }
 
 // extendLive writes the WAL rows after ls's prefix as chunks of up to
 // chunkRows rows — up to byte limit, or to the end of the file when limit is
 // negative — and publishes the longer prefix to queries. With fullOnly a
 // trailing short chunk is left in the WAL. Caller holds sealMu.
-func (s *Store) extendLive(ls *liveSegment, limit int64, chunkRows int, fullOnly bool) error {
+//
+// avail is how many rows the WAL holds after the prefix, or negative when the
+// caller does not know. Knowing it sizes each chunk's columns once and lets a
+// volume-triggered seal stop before reading a tail it would only discard.
+func (s *Store) extendLive(ls *liveSegment, limit int64, avail, chunkRows int, fullOnly bool) error {
 	f, err := os.Open(ls.walPath)
 	if err != nil {
 		return fmt.Errorf("live seal: open WAL: %w", err)
@@ -112,28 +120,42 @@ func (s *Store) extendLive(ls *liveSegment, limit int64, chunkRows int, fullOnly
 	if limit >= 0 {
 		r = io.LimitReader(f, limit-ls.offset)
 	}
-	sc := wal.NewScanner(bufio.NewReaderSize(r, walReadBufferBytes))
+	// Progressive sealing scans the WAL every few seconds under load; reuse
+	// one read-ahead buffer rather than allocating 256KB each time.
+	if s.sealReader == nil {
+		s.sealReader = bufio.NewReaderSize(nil, walReadBufferBytes)
+	}
+	s.sealReader.Reset(r)
+	defer s.sealReader.Reset(nil)
+	sc := wal.NewScanner(s.sealReader)
 
 	rows, offset := ls.rows, ls.offset
-	var batch []chunk.Entry
+	var row chunk.Entry
 	var werr error
 	for {
 		// A physical chunk never crosses a logical ID-chunk boundary, as in
 		// sealWAL, so ID ranges stay contiguous within each chunk.
 		target := min(chunkRows, chunkSize-rows%chunkSize)
-		batch = nextBatchGrowing(sc, batch[:0], target)
-		if len(batch) == 0 || (fullOnly && len(batch) < target) {
+		if avail >= 0 {
+			left := avail - (rows - ls.rows)
+			if left <= 0 || (fullOnly && left < target) {
+				break
+			}
+			target = min(target, left)
+		}
+		cw := newChunkWriter(target, s.opts.blockRows)
+		n := cw.fill(sc, target, &row)
+		if n == 0 || (fullOnly && n < target) {
 			break
 		}
-		if want := IDForPosition(ls.hour, rows); batch[0].ID != want {
-			werr = fmt.Errorf("live seal: WAL row %d has id %d, want %d", rows, batch[0].ID, want)
+		if want := IDForPosition(ls.hour, rows); cw.firstID() != want {
+			werr = fmt.Errorf("live seal: WAL row %d has id %d, want %d", rows, cw.firstID(), want)
 			break
 		}
-		if werr = writeChunk(ls.dir, len(ls.acc.meta.Chunks), batch, ls.acc.meta); werr != nil {
+		if werr = cw.write(ls.dir, ls.acc); werr != nil {
 			break
 		}
-		ls.acc.add(batch)
-		rows += len(batch)
+		rows += n
 		offset = ls.offset + sc.Consumed()
 	}
 	if werr == nil && sc.Err() != nil {
@@ -171,12 +193,17 @@ func (s *Store) publishLive(ls *liveSegment, rows int, offset int64) {
 
 // sealLivePrefix finishes the seal of an hour with a chunked prefix: the rows
 // after it become further chunks of the same segment, then the segment is
-// committed. Caller holds sealMu.
-func (s *Store) sealLivePrefix(ls *liveSegment) (*SegmentMeta, error) {
+// committed. total is the WAL's row count, or negative when unknown. Caller
+// holds sealMu.
+func (s *Store) sealLivePrefix(ls *liveSegment, total int) (*SegmentMeta, error) {
 	if IsSealComplete(ls.dir) {
 		return nil, fmt.Errorf("refusing to reseal %s: segment already sealed", SegmentDirName(ls.hour))
 	}
-	if err := s.extendLive(ls, -1, s.opts.SealChunkEntries, false); err != nil {
+	avail := -1
+	if total >= 0 {
+		avail = max(total-ls.rows, 0)
+	}
+	if err := s.extendLive(ls, -1, avail, s.opts.SealChunkEntries, false); err != nil {
 		return nil, err
 	}
 	return commitSeal(ls.dir, ls.walPath, ls.acc)
@@ -270,19 +297,4 @@ func clearUncommittedChunks(dir string) {
 		return
 	}
 	removeChunkFiles(dir)
-}
-
-// nextBatchGrowing is Scanner.NextBatch for a slice that grows as needed: a
-// progressive seal usually has far fewer rows waiting than a full chunk, and
-// preallocating a chunk's worth of entries for each one would cost more than
-// the rows it reads.
-func nextBatchGrowing(sc *wal.Scanner, dst []chunk.Entry, n int) []chunk.Entry {
-	for len(dst) < n {
-		var e chunk.Entry
-		if !sc.Next(&e) {
-			break
-		}
-		dst = append(dst, e)
-	}
-	return dst
 }

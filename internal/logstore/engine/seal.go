@@ -29,6 +29,12 @@ type SegmentMeta struct {
 	Dicts         map[string][]string `json:"dictionaries"`
 }
 
+// segmentFormatVersion is the on-disk format of segments this build writes
+// and the only one it reads: v3 is block-granular chunk files (chunk format
+// v3) with per-block ID filters in a v2 sidecar. Earlier segments are refused
+// at startup (see SegmentManager.scan) rather than read.
+const segmentFormatVersion = 3
+
 // effectiveSealChunkEntries resolves the physical row-group size for newly
 // sealed segments. It may be smaller than the logical ID chunk size; GetByID
 // resolves through meta.json ID ranges, so existing 50k chunks and new small
@@ -82,11 +88,12 @@ type HBucket struct {
 // Seal reads a WAL file, writes columnar chunks + inverted index + meta.json,
 // using full-size physical chunks. This is the 2-pass streaming seal process.
 func Seal(walPath string, segmentHour int64) (*SegmentMeta, error) {
-	return sealWAL(walPath, segmentHour, chunkSize)
+	return sealWAL(walPath, segmentHour, chunkSize, chunk.DefaultBlockRows)
 }
 
-// sealWAL is Seal with an explicit physical row-group size.
-func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta, error) {
+// sealWAL is Seal with an explicit physical row-group size and column block
+// size.
+func sealWAL(walPath string, segmentHour int64, chunkEntries, blockRows int) (*SegmentMeta, error) {
 	segDir := filepath.Dir(walPath)
 	segName := SegmentDirName(segmentHour)
 
@@ -120,23 +127,23 @@ func sealWAL(walPath string, segmentHour int64, chunkEntries int) (*SegmentMeta,
 	physicalChunkSize := effectiveSealChunkEntries(chunkEntries)
 	acc := newMetaAccumulator(segName, physicalChunkSize)
 	sc := wal.NewScanner(bufio.NewReaderSize(f, walReadBufferBytes))
-	batch := make([]chunk.Entry, 0, physicalChunkSize)
+	var row chunk.Entry
 	total := 0
 	for {
 		// Never let a physical row group cross a logical ID-chunk boundary.
 		// Within that boundary IDs are contiguous, so meta.IDRange can map an ID
 		// to its physical row without changing the composite ID format.
 		limit := min(physicalChunkSize, chunkSize-(total%chunkSize))
-		batch = sc.NextBatch(batch[:0], limit)
-		if len(batch) == 0 {
+		cw := newChunkWriter(limit, blockRows)
+		n := cw.fill(sc, limit, &row)
+		if n == 0 {
 			break
 		}
-		acc.add(batch)
-		if err := writeChunk(segDir, len(acc.meta.Chunks), batch, acc.meta); err != nil {
+		if err := cw.write(segDir, acc); err != nil {
 			f.Close()
 			return nil, err
 		}
-		total += len(batch)
+		total += n
 	}
 	err = sc.Err()
 	f.Close()
@@ -223,21 +230,28 @@ func commitSeal(segDir, walPath string, acc *metaAccumulator) (*SegmentMeta, err
 }
 
 // metaAccumulator builds a segment's meta.json incrementally, so the stats pass
-// can run over one chunk at a time instead of over a slice holding the whole
+// can run over one row at a time instead of over a slice holding the whole
 // hour. Everything it tracks is either a running total or a first/last value,
 // which is what makes streaming possible at all.
 type metaAccumulator struct {
 	meta     *SegmentMeta
 	dictSets map[string]map[string]bool
-	first    *chunk.Entry
-	last     chunk.Entry
 	seen     int
+	// The ID and received_at of the first and last rows added.
+	firstID, lastID     int64
+	firstRecv, lastRecv int64
+
+	// Consecutive entries almost always share a minute (received_at is
+	// assigned at append time), so the histogram key is formatted once per
+	// minute, not once per row.
+	lastMinute int64
+	minuteKey  string
 }
 
 func newMetaAccumulator(segName string, chunkEntries int) *metaAccumulator {
 	return &metaAccumulator{
 		meta: &SegmentMeta{
-			FormatVersion: 2,
+			FormatVersion: segmentFormatVersion,
 			ChunkEntries:  chunkEntries,
 			Segment:       segName,
 			Counts: MetaCounts{
@@ -254,59 +268,86 @@ func newMetaAccumulator(segName string, chunkEntries int) *metaAccumulator {
 			"env":        {},
 			"event_type": {},
 		},
+		lastMinute: -1,
 	}
 }
 
-// add folds one batch of entries into the running totals. The batch's backing
-// array is reused by the caller for the next batch, so anything retained here
-// is copied.
+// add folds a batch of entries into the running totals.
 func (a *metaAccumulator) add(entries []chunk.Entry) {
-	if len(entries) == 0 {
+	for i := range entries {
+		a.addEntry(&entries[i])
+	}
+}
+
+// addEntry folds one row into the running totals. It retains the row's
+// distinct dictionary values, nothing else.
+func (a *metaAccumulator) addEntry(e *chunk.Entry) {
+	if a.seen == 0 {
+		a.firstID, a.firstRecv = e.ID, e.ReceivedAt
+	}
+	a.lastID, a.lastRecv = e.ID, e.ReceivedAt
+	a.seen++
+
+	a.meta.Counts.ByLevel[e.Level]++
+	if e.Service != "" {
+		a.meta.Counts.ByService[e.Service]++
+		if isErrorLevel(e.Level) {
+			a.meta.Counts.ByServiceError[e.Service]++
+		}
+	}
+
+	if minute := e.ReceivedAt / 60000; minute != a.lastMinute {
+		a.lastMinute = minute
+		a.minuteKey = time.UnixMilli(minute * 60000).UTC().Format("2006-01-02T15:04")
+	}
+	bucket := a.meta.Histogram[a.minuteKey]
+	bucket.Total++
+	if isErrorLevel(e.Level) {
+		bucket.Errors++
+	}
+	a.meta.Histogram[a.minuteKey] = bucket
+
+	a.dictSets["level"][e.Level] = true
+	if e.Service != "" {
+		a.dictSets["service"][e.Service] = true
+	}
+	if e.Env != "" {
+		a.dictSets["env"][e.Env] = true
+	}
+	if e.EventType != "" {
+		a.dictSets["event_type"][e.EventType] = true
+	}
+}
+
+// merge folds the totals of rows accumulated separately — one chunk's, once
+// the chunk is written — into a, as if they had been added after a's rows.
+func (a *metaAccumulator) merge(o *metaAccumulator) {
+	if o.seen == 0 {
 		return
 	}
-	if a.first == nil {
-		first := entries[0]
-		a.first = &first
+	if a.seen == 0 {
+		a.firstID, a.firstRecv = o.firstID, o.firstRecv
 	}
-	a.last = entries[len(entries)-1]
-	a.seen += len(entries)
-
-	// Consecutive entries almost always share a minute (received_at is assigned
-	// at append time), so the key is formatted once per minute, not once per row.
-	var lastMinute int64 = -1
-	var minuteKey string
-
-	for i := range entries {
-		e := &entries[i]
-
-		a.meta.Counts.ByLevel[e.Level]++
-		if e.Service != "" {
-			a.meta.Counts.ByService[e.Service]++
-			if isErrorLevel(e.Level) {
-				a.meta.Counts.ByServiceError[e.Service]++
-			}
-		}
-
-		if minute := e.ReceivedAt / 60000; minute != lastMinute {
-			lastMinute = minute
-			minuteKey = time.UnixMilli(minute * 60000).UTC().Format("2006-01-02T15:04")
-		}
-		bucket := a.meta.Histogram[minuteKey]
-		bucket.Total++
-		if isErrorLevel(e.Level) {
-			bucket.Errors++
-		}
-		a.meta.Histogram[minuteKey] = bucket
-
-		a.dictSets["level"][e.Level] = true
-		if e.Service != "" {
-			a.dictSets["service"][e.Service] = true
-		}
-		if e.Env != "" {
-			a.dictSets["env"][e.Env] = true
-		}
-		if e.EventType != "" {
-			a.dictSets["event_type"][e.EventType] = true
+	a.lastID, a.lastRecv = o.lastID, o.lastRecv
+	a.seen += o.seen
+	for k, v := range o.meta.Counts.ByLevel {
+		a.meta.Counts.ByLevel[k] += v
+	}
+	for k, v := range o.meta.Counts.ByService {
+		a.meta.Counts.ByService[k] += v
+	}
+	for k, v := range o.meta.Counts.ByServiceError {
+		a.meta.Counts.ByServiceError[k] += v
+	}
+	for k, b := range o.meta.Histogram {
+		cur := a.meta.Histogram[k]
+		cur.Total += b.Total
+		cur.Errors += b.Errors
+		a.meta.Histogram[k] = cur
+	}
+	for name, set := range o.dictSets {
+		for v := range set {
+			a.dictSets[name][v] = true
 		}
 	}
 }
@@ -321,11 +362,11 @@ func (a *metaAccumulator) finish() *SegmentMeta {
 // resolve fills meta's whole-segment fields from the rows added so far.
 func (a *metaAccumulator) resolve(meta *SegmentMeta) {
 	meta.EntryCount = a.seen
-	if a.first != nil {
-		meta.IDRange = [2]int64{a.first.ID, a.last.ID}
+	if a.seen > 0 {
+		meta.IDRange = [2]int64{a.firstID, a.lastID}
 		meta.TimeRange = [2]string{
-			time.UnixMilli(a.first.ReceivedAt).UTC().Format(time.RFC3339),
-			time.UnixMilli(a.last.ReceivedAt).UTC().Format(time.RFC3339),
+			time.UnixMilli(a.firstRecv).UTC().Format(time.RFC3339),
+			time.UnixMilli(a.lastRecv).UTC().Format(time.RFC3339),
 		}
 	}
 	for name, set := range a.dictSets {
@@ -353,43 +394,82 @@ func (a *metaAccumulator) snapshot() *SegmentMeta {
 	return &m
 }
 
-// writeChunk runs the write pass for one chunk: the columnar file plus its
-// inverted index, recorded in meta.
-func writeChunk(segDir string, ci int, entries []chunk.Entry, meta *SegmentMeta) error {
+// chunkWriter accumulates one chunk a row at a time and writes it: the
+// column file, its inverted index, its skip metadata and filter sidecar. It
+// keeps the open column block in encoded form, finished blocks compressed and
+// the stats as sets, never the rows, so a seal's working set no longer grows
+// with a chunk's worth of decoded entries.
+type chunkWriter struct {
+	cols  *chunk.Builder
+	idx   *index.Builder
+	stats *chunkStatsBuilder
+	// meta holds this chunk's rows' share of the segment totals, merged into
+	// the segment's accumulator once the chunk is written.
+	meta *metaAccumulator
+}
+
+// newChunkWriter returns a writer for a chunk of about rows rows, its columns
+// in blocks of blockRows rows.
+func newChunkWriter(rows, blockRows int) *chunkWriter {
+	return &chunkWriter{
+		cols:  chunk.NewBuilder(rows, blockRows),
+		idx:   index.NewBuilder(),
+		stats: newChunkStatsBuilder(blockRows),
+		meta:  newMetaAccumulator("", 0),
+	}
+}
+
+// len is the number of rows added.
+func (w *chunkWriter) len() int { return w.meta.seen }
+
+// firstID is the ID of the first row added.
+func (w *chunkWriter) firstID() int64 { return w.meta.firstID }
+
+// add appends a row. Nothing retains e itself.
+func (w *chunkWriter) add(e *chunk.Entry) {
+	w.idx.Add(uint32(w.len()), e.Message)
+	w.cols.Add(e)
+	w.stats.add(e)
+	w.meta.addEntry(e)
+}
+
+// fill reads up to n rows from sc into the chunk, decoding each into row,
+// and returns how many it read.
+func (w *chunkWriter) fill(sc *wal.Scanner, n int, row *chunk.Entry) int {
+	start := w.len()
+	for w.len()-start < n && sc.Next(row) {
+		w.add(row)
+	}
+	return w.len() - start
+}
+
+// write writes the chunk as the next chunk of acc's segment in segDir, and
+// folds its rows into acc.
+func (w *chunkWriter) write(segDir string, acc *metaAccumulator) error {
+	ci := len(acc.meta.Chunks)
 	chunkPath := filepath.Join(segDir, fmt.Sprintf("chunk_%03d.col", ci))
 	idxPath := filepath.Join(segDir, fmt.Sprintf("chunk_%03d.idx", ci))
+	n := w.len()
 
-	w, err := chunk.NewWriter(chunkPath, entries)
-	if err != nil {
-		return fmt.Errorf("create chunk %d: %w", ci, err)
+	if err := w.cols.WriteFile(chunkPath); err != nil {
+		return fmt.Errorf("write chunk %d: %w", ci, err)
 	}
-	if err := w.WriteAllColumns(); err != nil {
-		w.Close()
-		return fmt.Errorf("write chunk %d columns: %w", ci, err)
-	}
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("close chunk %d: %w", ci, err)
-	}
-
-	idxBuilder := index.NewBuilder()
-	for ri := range entries {
-		idxBuilder.Add(uint32(ri), entries[ri].Message)
-	}
-	if err := idxBuilder.Write(idxPath, len(entries)); err != nil {
+	if err := w.idx.Write(idxPath, n); err != nil {
 		return fmt.Errorf("write index %d: %w", ci, err)
 	}
 
 	cm := ChunkMeta{
 		Index:      ci,
-		EntryCount: len(entries),
-		IDRange:    [2]int64{entries[0].ID, entries[len(entries)-1].ID},
+		EntryCount: n,
+		IDRange:    [2]int64{w.meta.firstID, w.meta.lastID},
 	}
-	filters := chunkStats(entries, &cm)
-	addTermFilter(filters, &cm, idxBuilder)
+	filters := w.stats.finish(&cm)
+	addTermFilter(filters, &cm, w.idx)
 	if err := writeChunkFilters(chunkFilterPath(segDir, ci), filters, cm.Filters); err != nil {
 		return fmt.Errorf("write filters %d: %w", ci, err)
 	}
-	meta.Chunks = append(meta.Chunks, cm)
+	acc.meta.Chunks = append(acc.meta.Chunks, cm)
+	acc.merge(w.meta)
 	return nil
 }
 

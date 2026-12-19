@@ -13,7 +13,6 @@ type MCPActivityStore interface {
 	ListByInvestigationSession(ctx context.Context, sessionID string) ([]MCPActivityEvent, error)
 	Prune(ctx context.Context, olderThan time.Duration) (int64, error)
 	SetSuggestionTracking(ctx context.Context, invSessionID string, stepIndex int, wasSuggested bool, rank int) error
-	UpdateFollowedBy(ctx context.Context, invSessionID string, stepIndex int, followedBy string) error
 }
 
 // AuditStore tracks admin actions for security audit trail.

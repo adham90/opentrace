@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 
 	"github.com/adham90/opentrace/internal/logstore/chunk"
@@ -20,7 +20,14 @@ var ErrEntryNotFound = errors.New("log entry not found")
 func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 	hour, _, _ := DecodeID(id)
 
-	seg := s.segments.FindSegmentByID(id)
+	segments, srcs := s.segments, []walSource(nil)
+	if s.reader != nil {
+		var err error
+		if segments, srcs, err = s.readerView(); err != nil {
+			return nil, err
+		}
+	}
+	seg := segments.FindSegmentByID(id)
 	if seg == nil {
 		// Not in a sealed segment: the chunked prefix of an unsealed hour, or
 		// failing that the WAL rows after it.
@@ -31,7 +38,10 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 		}
 	}
 	if seg == nil {
-		return findInWALs(s.walCache, s.walPaths(), id)
+		if srcs == nil {
+			srcs = s.walPaths()
+		}
+		return findInWALs(s.walCache, srcs, id)
 	}
 
 	chunkNum, row, ok := locatePhysicalChunk(seg.Meta, id)
@@ -39,9 +49,9 @@ func (s *Store) GetByID(id int64) (*chunk.Entry, error) {
 		return nil, fmt.Errorf("%w: entry ID %d", ErrEntryNotFound, id)
 	}
 	chunkPath := filepath.Join(seg.DirPath, fmt.Sprintf("chunk_%03d.col", chunkNum))
-	r, err := chunk.OpenReader(chunkPath)
+	r, err := s.openChunk(chunkPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			// Retention can delete the segment between the lookup and the open.
 			return nil, fmt.Errorf("%w: entry ID %d", ErrEntryNotFound, id)
 		}

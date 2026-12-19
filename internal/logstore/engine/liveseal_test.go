@@ -236,8 +236,8 @@ func TestReaderLeavesTheOwnersLiveChunksAlone(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 	t.Cleanup(func() { reader.Close() })
-	if reader.writer.SegmentHour() != owner.writer.SegmentHour() {
-		t.Skip("the wall-clock hour turned during the test")
+	if reader.writer != nil {
+		t.Fatal("a reader opened a WAL writer")
 	}
 	if reader.liveStop != nil {
 		t.Fatal("a reader started the live sealer")

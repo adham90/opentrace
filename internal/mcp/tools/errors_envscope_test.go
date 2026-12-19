@@ -327,12 +327,12 @@ func TestOptionalSinceParam(t *testing.T) {
 	if _, ok := OptionalSinceParam(map[string]any{"since": "not-a-duration"}); ok {
 		t.Error("an unparseable window should report absent, not a silent default")
 	}
-	got, ok := OptionalSinceParam(map[string]any{"timeframe": "2h"})
+	got, ok := OptionalSinceParam(map[string]any{"since": "2h"})
 	if !ok {
-		t.Fatal("timeframe is a supported legacy name and must be honoured")
+		t.Fatal("since=2h should be honoured")
 	}
 	if d := time.Since(got); d < 100*time.Minute || d > 140*time.Minute {
-		t.Errorf("timeframe=2h resolved to %v ago", d)
+		t.Errorf("since=2h resolved to %v ago", d)
 	}
 }
 

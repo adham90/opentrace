@@ -14,7 +14,10 @@ import (
 // watcher's COUNT DISTINCT for one service, level and environment must not be
 // computed across every service, level and environment.
 func (s *Store) DistinctValues(column string, start, end time.Time, service, level, environment string) ([]string, error) {
-	segs, walPaths := s.queryView(start, end)
+	segs, walPaths, err := s.queryView(start, end)
+	if err != nil {
+		return nil, err
+	}
 
 	// For dict-encoded columns, read from meta.json dictionaries
 	dictColumns := map[string]bool{

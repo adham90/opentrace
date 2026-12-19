@@ -38,19 +38,31 @@ func (rb *RingBuffer) Push(entries []chunk.Entry) {
 	if len(entries) > ringSize {
 		entries = entries[len(entries)-ringSize:]
 	}
+
+	rb.mu.Lock()
+	for i := range entries {
+		slot := &rb.entries[rb.head%ringSize]
+		*slot = entries[i]
+		slot.Body = nil
+		rb.head++
+		rb.count++
+	}
+	// Checked under rb.mu: SnapshotAndSubscribe registers while holding it,
+	// so a subscriber either sees this batch in its snapshot or is counted
+	// here. Without subscribers — the common case — no copy is made at all.
+	rb.subMu.Lock()
+	subscribed := len(rb.subs) > 0
+	rb.subMu.Unlock()
+	rb.mu.Unlock()
+	if !subscribed {
+		return
+	}
+
 	projected := make([]chunk.Entry, len(entries))
 	for i := range entries {
 		projected[i] = entries[i]
 		projected[i].Body = nil
 	}
-
-	rb.mu.Lock()
-	for _, e := range projected {
-		rb.entries[rb.head%ringSize] = e
-		rb.head++
-		rb.count++
-	}
-	rb.mu.Unlock()
 
 	// Fan out to subscribers (non-blocking)
 	rb.subMu.Lock()

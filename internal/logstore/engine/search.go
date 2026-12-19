@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -124,7 +125,10 @@ func (s *Store) Search(params SearchParams) (*SearchResult, error) {
 	// candidates to one bounded top-N.
 	need := params.Offset + params.Limit
 	params = params.prepared()
-	segs, walPaths := s.queryView(*params.Start, *params.End)
+	segs, walPaths, err := s.queryView(*params.Start, *params.End)
+	if err != nil {
+		return nil, err
+	}
 
 	// Unsealed WALs first (live hour + any seal in progress): they hold the
 	// newest rows, so for the usual newest-first query they fill most of the
@@ -188,15 +192,19 @@ func (s *Store) searchSegment(seg *LoadedSegment, params SearchParams) ([]chunk.
 }
 
 // openChunkRows opens a chunk, resolves the full-text query through the
-// inverted index, and applies every column-indexed filter — everything up to
-// the point where a caller decides what to do with the surviving rows.
+// inverted index, narrows to the column blocks the chunk's per-block ID filters
+// admit, and applies every column-indexed filter — everything up to the point
+// where a caller decides what to do with the surviving rows.
 //
-// The returned reader is the caller's to close.
-func openChunkRows(cache *columnCache, indexes *index.Cache, chunkPath, idxPath string, params SearchParams) (*chunk.Reader, *chunkColumns, []int, error) {
+// The returned reader is the caller's to close; it is nil when the full-text
+// query has no match in the chunk.
+func (s *Store) openChunkRows(seg *LoadedSegment, cm *ChunkMeta, params SearchParams) (*chunk.Reader, *chunkColumns, []int, error) {
+	chunkPath, idxPath := chunkFilePaths(seg, cm)
+
 	// Step 1: If full-text query, use inverted index to get candidate rows
-	var candidates map[uint32]bool
+	var candidates []int
 	if params.Query != "" {
-		idx, err := indexes.Open(idxPath)
+		idx, err := s.indexes.Open(idxPath)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("open index: %w", err)
 		}
@@ -207,43 +215,178 @@ func openChunkRows(cache *columnCache, indexes *index.Cache, chunkPath, idxPath 
 		if len(rowIDs) == 0 {
 			return nil, nil, nil, nil // no FTS matches
 		}
-		candidates = make(map[uint32]bool, len(rowIDs))
-		for _, id := range rowIDs {
-			candidates[id] = true
+		candidates = make([]int, len(rowIDs))
+		for i, id := range rowIDs {
+			candidates[i] = int(id)
 		}
+		sort.Ints(candidates)
+		candidates = slices.Compact(candidates)
 	}
 
 	// Step 2: Open chunk and filter by column values
-	r, err := chunk.OpenReader(chunkPath)
+	r, err := s.openChunk(chunkPath)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("open chunk: %w", err)
+		return nil, nil, nil, err
 	}
 
 	// Decode each column at most once for this scan, and reuse decodings of this
 	// immutable chunk across queries through the shared cache.
-	cols := newCachedChunkColumns(r, cache, chunkPath)
+	cols := newCachedChunkColumns(r, s.columns, chunkPath)
 
-	// Start with all rows (or FTS candidates)
+	// Start with all rows (or FTS candidates) of the blocks that may match.
+	blocks, narrowed := s.candidateBlocks(seg, cm, params, r)
 	var matchingRows []int
-	if candidates != nil {
-		matchingRows = make([]int, 0, len(candidates))
-		for row := range candidates {
-			matchingRows = append(matchingRows, int(row))
-		}
-		sort.Ints(matchingRows)
-	} else {
+	switch {
+	case candidates != nil && narrowed:
+		matchingRows = rowsInBlocks(candidates, blocks, r.BlockRows())
+	case candidates != nil:
+		matchingRows = candidates
+	case narrowed:
+		matchingRows = blockRowRange(blocks, r.BlockRows(), r.EntryCount)
+	default:
 		matchingRows = make([]int, r.EntryCount)
 		for i := range matchingRows {
 			matchingRows[i] = i
 		}
 	}
+	if len(matchingRows) == 0 {
+		return r, cols, nil, nil
+	}
 
-	matchingRows, err = applyColumnFilters(cols, params, matchingRows)
+	matchingRows, err = applyColumnFilters(cols, chunkFilterParams(cm, params), matchingRows)
 	if err != nil {
 		r.Close()
 		return nil, nil, nil, err
 	}
 	return r, cols, matchingRows, nil
+}
+
+// openChunk opens a sealed chunk file, refusing any format but the
+// block-granular one this build writes: an older file would be read through
+// code paths that no longer exist for it, so it is an error, not a fallback.
+//
+// The parsed header and directory are kept in the column cache: a sealed
+// chunk never changes, and re-reading them cost every chunk scan two reads
+// and a directory parse.
+func (s *Store) openChunk(path string) (*chunk.Reader, error) {
+	key := columnKey{chunkPath: path, column: layoutCacheColumn}
+	var layout *chunk.Layout
+	if v, ok := s.columns.get(key); ok {
+		layout, _ = v.(*chunk.Layout)
+	}
+	r, err := chunk.OpenReaderLayout(path, layout)
+	if err != nil {
+		return nil, fmt.Errorf("open chunk: %w", err)
+	}
+	if layout == nil && r.Version == chunk.Version {
+		s.columns.put(key, r.Layout, r.Layout.Bytes())
+	}
+	if r.Version != chunk.Version {
+		r.Close()
+		return nil, fmt.Errorf("chunk %s is in chunk format v%d; this build reads only v%d: "+
+			"the log data dir predates the block format, move it aside and restart", path, r.Version, chunk.Version)
+	}
+	return r, nil
+}
+
+// chunkFilterParams drops the time range from params when the chunk's
+// recorded event-time range lies wholly inside it: every row passes, so
+// reading the ts column to check would be wasted.
+func chunkFilterParams(cm *ChunkMeta, params SearchParams) SearchParams {
+	if cm == nil || cm.TsRange == nil {
+		return params
+	}
+	if (params.Start == nil || cm.TsRange[0] >= params.Start.UnixMilli()) &&
+		(params.End != nil && cm.TsRange[1] <= params.End.UnixMilli()) {
+		params.Start, params.End = nil, nil
+	}
+	return params
+}
+
+// candidateBlocks returns the column blocks of a chunk that may hold rows
+// matching params' ID filters, judged from the chunk's per-block Bloom
+// filters, and whether that narrowed anything. Without usable per-block
+// filters every block is a candidate.
+func (s *Store) candidateBlocks(seg *LoadedSegment, cm *ChunkMeta, p SearchParams, r *chunk.Reader) ([]int, bool) {
+	if len(cm.Filters) == 0 || (p.TraceID == "" && p.RequestID == "") {
+		return nil, false
+	}
+	var filters map[string]*bloomFilter
+	var blocks []int
+	narrowed := false
+	for _, f := range []struct{ col, want string }{{"trace_id", p.TraceID}, {"request_id", p.RequestID}} {
+		if f.want == "" || !slices.Contains(cm.Filters, f.col) {
+			continue
+		}
+		if filters == nil {
+			var err error
+			if filters, err = s.loadChunkFilters(chunkFilterPath(seg.DirPath, cm.Index)); err != nil {
+				slog.Warn("search: unreadable chunk filters; scanning", "segment", seg.DirName, "chunk", cm.Index, "error", err)
+				return nil, false
+			}
+		}
+		bf, ok := filters[f.col]
+		if !ok || bf.blockRows != r.BlockRows() || len(bf.blocks) != r.Blocks() {
+			continue
+		}
+		got, ok := bf.blocksFor(f.want)
+		if !ok {
+			continue
+		}
+		if narrowed {
+			got = intersectSorted(blocks, got)
+		}
+		blocks, narrowed = got, true
+	}
+	return blocks, narrowed
+}
+
+// intersectSorted returns the values present in both ascending slices.
+func intersectSorted(a, b []int) []int {
+	var out []int
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		switch {
+		case a[i] < b[j]:
+			i++
+		case a[i] > b[j]:
+			j++
+		default:
+			out = append(out, a[i])
+			i++
+			j++
+		}
+	}
+	return out
+}
+
+// blockRowRange lists every row of the given ascending blocks.
+func blockRowRange(blocks []int, blockRows, entries int) []int {
+	var rows []int
+	for _, b := range blocks {
+		for row := b * blockRows; row < min((b+1)*blockRows, entries); row++ {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+// rowsInBlocks keeps the ascending rows that fall in the ascending blocks.
+func rowsInBlocks(rows, blocks []int, blockRows int) []int {
+	out := make([]int, 0, len(rows))
+	j := 0
+	for _, row := range rows {
+		b := row / blockRows
+		for j < len(blocks) && blocks[j] < b {
+			j++
+		}
+		if j == len(blocks) {
+			break
+		}
+		if blocks[j] == b {
+			out = append(out, row)
+		}
+	}
+	return out
 }
 
 // scanSegment applies params to a sealed segment and hands each chunk's decoded
@@ -262,8 +405,7 @@ func (s *Store) scanSegment(seg *LoadedSegment, params SearchParams, visit func(
 		if !s.chunkMayMatch(seg, cm, params) {
 			continue
 		}
-		chunkPath, idxPath := chunkFilePaths(seg, cm)
-		r, cols, rows, err := openChunkRows(s.columns, s.indexes, chunkPath, idxPath, params)
+		r, cols, rows, err := s.openChunkRows(seg, cm, params)
 		if err != nil {
 			return fmt.Errorf("scan chunk %d: %w", cm.Index, err)
 		}
@@ -285,8 +427,8 @@ func (s *Store) scanSegment(seg *LoadedSegment, params SearchParams, visit func(
 // post-read filter stopped the scan at a full page, making matched a lower
 // bound.
 func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchParams) (entries []chunk.Entry, matched int, exact bool, err error) {
-	chunkPath, idxPath := chunkFilePaths(seg, cm)
-	r, cols, matchingRows, err := openChunkRows(s.columns, s.indexes, chunkPath, idxPath, params)
+	chunkPath, _ := chunkFilePaths(seg, cm)
+	r, cols, matchingRows, err := s.openChunkRows(seg, cm, params)
 	if err != nil {
 		return nil, 0, false, err
 	}
@@ -361,14 +503,18 @@ func (s *Store) searchChunk(seg *LoadedSegment, cm *ChunkMeta, params SearchPara
 // a scan that has to materialize rows to filter them still meets the newest
 // (or oldest) candidates first and can stop early.
 func rowsInTsOrder(c *chunkColumns, rows []int, asc bool) ([]int, error) {
-	tsValues, err := c.zstdInt64("ts")
+	tsValues, err := c.tsFor(rows)
 	if err != nil {
 		return nil, fmt.Errorf("read ts column for ordering: %w", err)
+	}
+	tsOf := make(map[int]int64, len(rows))
+	for k, row := range rows {
+		tsOf[row], _ = tsValues.at(k, row)
 	}
 	ordered := make([]int, len(rows))
 	copy(ordered, rows)
 	sort.Slice(ordered, func(i, j int) bool {
-		ti, tj := tsAt(tsValues, ordered[i]), tsAt(tsValues, ordered[j])
+		ti, tj := tsOf[ordered[i]], tsOf[ordered[j]]
 		if ti != tj {
 			if asc {
 				return ti < tj
@@ -429,16 +575,25 @@ func materializeUntil(cols *chunkColumns, rows []int, params SearchParams, n int
 // A failed ts read is reported rather than silently answered with an unordered
 // row set: the caller would present the wrong rows as "the newest N".
 func topRowsByTs(c *chunkColumns, rows []int, asc bool, n int) ([]int, error) {
-	tsValues, err := c.zstdInt64("ts")
+	tsValues, err := c.tsFor(rows)
 	if err != nil {
 		return nil, fmt.Errorf("read ts column for ordering: %w", err)
 	}
-	return selectTopRows(tsValues, rows, asc, n), nil
+	return selectTopRowsBy(rows, asc, n, func(k, row int) int64 {
+		ts, _ := tsValues.at(k, row)
+		return ts
+	}), nil
 }
 
 // selectTopRows picks the n rows that sort first by timestamp and returns them
 // in ascending row order, so the caller's sequential read stays in order.
 func selectTopRows(tsValues []int64, rows []int, asc bool, n int) []int {
+	return selectTopRowsBy(rows, asc, n, func(_, row int) int64 { return tsAt(tsValues, row) })
+}
+
+// selectTopRowsBy is selectTopRows with each row's timestamp given by tsOf,
+// called with the row's position in rows and its number.
+func selectTopRowsBy(rows []int, asc bool, n int, tsOf func(k, row int) int64) []int {
 	if n <= 0 || len(rows) <= n {
 		return rows
 	}
@@ -446,8 +601,8 @@ func selectTopRows(tsValues []int64, rows []int, asc bool, n int) []int {
 	// Keep only the page-sized winner set. Sorting every candidate allocated a
 	// second full row slice and cost O(rows log rows) for a 50-row answer.
 	h := &rowTopHeap{asc: asc, rows: make([]rowCandidate, 0, n)}
-	for _, row := range rows {
-		candidate := rowCandidate{row: row, ts: tsAt(tsValues, row)}
+	for k, row := range rows {
+		candidate := rowCandidate{row: row, ts: tsOf(k, row)}
 		if h.Len() < n {
 			heap.Push(h, candidate)
 			continue

@@ -87,18 +87,55 @@ func (t chunkTask) cannotBeat(worst int64, asc bool) bool {
 // the "latest 50" over a week used to decode every chunk of the week to keep
 // fifty rows from the newest hour.
 //
+// When params can be judged from the chunks' filter sidecars (an ID filter or
+// full-text terms), waves are formed only from chunks the sidecars admit,
+// checked ahead of the waves in parallel batches. A selective query used to
+// spend a wave on every run of chunks it could not match, and its few real
+// matches — each spread into its own wave — were scanned one after another.
+//
 // It returns the number of matching rows counted in the chunks it scanned,
 // and whether that count is a lower bound: chunks were left unscanned, or a
 // body-dependent filter stopped a chunk at a full page.
 func (s *Store) searchSealed(tasks []chunkTask, params SearchParams, need int, top *entryTopHeap) (total int, estimate bool) {
+	conc := max(s.opts.SearchConcurrency, 1)
+	ready, next := tasks, len(tasks)
+	if sidecarSelective(params) {
+		ready, next = nil, 0
+	}
 	window := 1
-	for i := 0; i < len(tasks); {
-		if top.Len() >= need && tasks[i].cannotBeat(top.entries[0].Ts, params.SortAsc) {
-			return total, true
+	for {
+		if top.Len() >= need {
+			var head *chunkTask
+			if len(ready) > 0 {
+				head = &ready[0]
+			} else if next < len(tasks) {
+				head = &tasks[next]
+			}
+			if head == nil {
+				break
+			}
+			if head.cannotBeat(top.entries[0].Ts, params.SortAsc) {
+				return total, true
+			}
 		}
-		wave := tasks[i:min(i+window, len(tasks))]
-		i += len(wave)
-		window = min(window*2, max(s.opts.SearchConcurrency, 1))
+		for len(ready) < window && next < len(tasks) {
+			batch := tasks[next:min(next+prefilterBatch*conc, len(tasks))]
+			next += len(batch)
+			admitted := s.prefilterChunks(batch, params, conc)
+			if len(admitted)*selectiveShare < len(batch) {
+				// The sidecars rule out most chunks, so the ones left are
+				// likely matches rather than a run to stop early in: scan
+				// them all at once instead of ramping up one wave at a time.
+				window = conc
+			}
+			ready = append(ready, admitted...)
+		}
+		if len(ready) == 0 {
+			break
+		}
+		wave := ready[:min(window, len(ready))]
+		ready = ready[len(wave):]
+		window = min(window*2, conc)
 
 		results := s.runChunkWave(wave, params)
 		for _, r := range results {
@@ -110,6 +147,56 @@ func (s *Store) searchSealed(tasks []chunkTask, params SearchParams, need int, t
 		}
 	}
 	return total, estimate
+}
+
+// selectiveShare: when sidecars admit fewer than 1/selectiveShare of a batch,
+// waves go straight to full concurrency.
+const selectiveShare = 4
+
+// prefilterBatch is how many chunks per unit of search concurrency are
+// checked against their sidecars at a time when forming waves.
+const prefilterBatch = 2
+
+// sidecarSelective reports whether params carries a filter the chunk
+// sidecars can rule chunks out on.
+func sidecarSelective(p SearchParams) bool {
+	return p.TraceID != "" || p.RequestID != "" || p.UserID != "" || p.ErrorFingerprint != "" || len(p.queryTokens) > 0
+}
+
+// prefilterChunks returns, in order, the tasks whose sidecars admit params,
+// checking up to conc of them at once. A check that panics admits its chunk:
+// the scan that follows reports the failure.
+func (s *Store) prefilterChunks(batch []chunkTask, params SearchParams, conc int) []chunkTask {
+	keep := make([]bool, len(batch))
+	var wg sync.WaitGroup
+	workers := min(conc, len(batch))
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < len(batch); i += workers {
+				keep[i] = s.chunkAdmits(batch[i], params)
+			}
+		}(w)
+	}
+	wg.Wait()
+	out := batch[:0:0]
+	for i, t := range batch {
+		if keep[i] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (s *Store) chunkAdmits(t chunkTask, params SearchParams) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("search: recovered from chunk filter panic", "segment", t.seg.DirName, "chunk", t.chunk.Index, "panic", r)
+			ok = true
+		}
+	}()
+	return s.chunkMayMatchFilters(t.seg, t.chunk, params)
 }
 
 type chunkResult struct {

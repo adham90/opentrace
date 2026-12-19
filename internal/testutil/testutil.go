@@ -35,7 +35,7 @@ func SetupTestBunDB(t *testing.T) *bun.DB {
 }
 
 // SetupTestDB opens an in-memory SQLite database with all migrations applied.
-// Returns the underlying *sql.DB for backward compatibility.
+// Returns the underlying *sql.DB, for tests that query it directly.
 // The database is automatically closed when the test completes.
 func SetupTestDB(t *testing.T) *sql.DB {
 	t.Helper()

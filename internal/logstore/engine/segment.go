@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/adham90/opentrace/internal/logstore/chunk"
 )
 
 // SegmentManager manages the lifecycle of sealed segments and the active WAL.
@@ -17,8 +19,26 @@ type SegmentManager struct {
 	mu       sync.RWMutex
 	dataDir  string
 	segments []*LoadedSegment // sorted by segment hour, ascending
-	// chunkEntries is the physical row-group size recovery seals write.
+	// chunkEntries and blockRows are the physical row-group and column block
+	// sizes recovery seals write.
 	chunkEntries int
+	blockRows    int
+}
+
+// FormatError reports a sealed segment written in a storage format this build
+// does not read. Old segments are not converted or read through a fallback:
+// the store refuses to open, so a query can never answer from data it cannot
+// decode correctly.
+type FormatError struct {
+	DataDir string
+	Segment string
+	Version int
+}
+
+func (e *FormatError) Error() string {
+	return fmt.Sprintf("log data dir %s holds segment %s in storage format v%d; this build reads only v%d. "+
+		"Move the log data dir aside (or delete it) and restart to start a fresh store",
+		e.DataDir, e.Segment, e.Version, segmentFormatVersion)
 }
 
 // LoadedSegment is a sealed segment loaded into memory (metadata only).
@@ -37,7 +57,12 @@ func NewSegmentManager(dataDir string) (*SegmentManager, error) {
 // newSegmentManager is NewSegmentManager with the row-group size recovery
 // seals use.
 func newSegmentManager(dataDir string, chunkEntries int) (*SegmentManager, error) {
-	sm := &SegmentManager{dataDir: dataDir, chunkEntries: effectiveSealChunkEntries(chunkEntries)}
+	return newSegmentManagerBlocks(dataDir, chunkEntries, chunk.DefaultBlockRows)
+}
+
+// newSegmentManagerBlocks is newSegmentManager with the column block size too.
+func newSegmentManagerBlocks(dataDir string, chunkEntries, blockRows int) (*SegmentManager, error) {
+	sm := &SegmentManager{dataDir: dataDir, chunkEntries: effectiveSealChunkEntries(chunkEntries), blockRows: blockRows}
 
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
@@ -88,6 +113,9 @@ func (sm *SegmentManager) scan() error {
 			slog.Warn("segment: invalid meta.json", "dir", entry.Name(), "error", err)
 			continue
 		}
+		if meta.FormatVersion != segmentFormatVersion {
+			return &FormatError{DataDir: sm.dataDir, Segment: entry.Name(), Version: meta.FormatVersion}
+		}
 
 		hour := parseSegmentHour(entry.Name())
 		segments = append(segments, &LoadedSegment{
@@ -133,7 +161,7 @@ func (sm *SegmentManager) recoverDir(dirPath, dirName string, currentHour int64)
 		CleanIncompleteSeal(dirPath)
 		for _, walFile := range sealingFiles {
 			slog.Info("segment: re-sealing from WAL", "wal", walFile)
-			if _, err := sealWAL(walFile, hour, sm.chunkEntries); err != nil {
+			if _, err := sealWAL(walFile, hour, sm.chunkEntries, sm.blockRows); err != nil {
 				slog.Error("segment: re-seal failed", "error", err, "wal", walFile)
 			}
 		}
@@ -156,9 +184,17 @@ func (sm *SegmentManager) recoverDir(dirPath, dirName string, currentHour int64)
 		return
 	}
 	slog.Warn("segment: sealing orphaned active WAL from a previous hour", "dir", dirName)
-	if _, err := sealWAL(sealingPath, hour, sm.chunkEntries); err != nil {
+	if _, err := sealWAL(sealingPath, hour, sm.chunkEntries, sm.blockRows); err != nil {
 		slog.Error("segment: orphan seal failed", "error", err, "dir", dirName)
 	}
+}
+
+// replace swaps in a whole sorted segment list. A reader store rebuilds its
+// list from the directory rather than registering the seals it never ran.
+func (sm *SegmentManager) replace(segments []*LoadedSegment) {
+	sm.mu.Lock()
+	sm.segments = segments
+	sm.mu.Unlock()
 }
 
 // Register adds a newly sealed segment to the manager.

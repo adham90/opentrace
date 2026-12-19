@@ -69,10 +69,6 @@ func (m *MCPActivityStore) SetSuggestionTracking(_ context.Context, _ string, _ 
 	return nil
 }
 
-func (m *MCPActivityStore) UpdateFollowedBy(_ context.Context, _ string, _ int, _ string) error {
-	return nil
-}
-
 // ===========================================================================
 // AgentNoteStore
 // ===========================================================================

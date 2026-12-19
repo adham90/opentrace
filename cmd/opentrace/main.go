@@ -5,10 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -45,6 +45,7 @@ import (
 	"github.com/adham90/opentrace/internal/watcher"
 	"github.com/adham90/opentrace/pkg/server"
 	"github.com/adham90/opentrace/pkg/store"
+	"github.com/uptrace/bun"
 )
 
 const (
@@ -152,8 +153,10 @@ func printUsage(w io.Writer) {
 
 // initApp performs shared initialization: config, SQLite database,
 // migrations, stores, and connector registry. owner is true for a process that
-// owns the log store as its writer (`serve`, `seed`); a reader sharing the
-// data dir with a running server must not run the owner's background sealing.
+// owns the data dir (`serve`, `seed`). A reader sharing it with a running
+// server (a local `opentrace mcp`) opens it strictly read-only: it creates no
+// directory, runs no migration, opens SQLite read-only and the log store
+// without a WAL writer, so nothing it does can change the owner's files.
 func initApp(ctx context.Context, owner bool) (*server.Deps, *engine.Store, error) {
 	config.LoadEnvFile(".env")
 
@@ -164,33 +167,10 @@ func initApp(ctx context.Context, owner bool) (*server.Deps, *engine.Store, erro
 	logOpts := applyPerformanceConfig(cfg.Performance)
 	logOpts.Reader = !owner
 
-	// Ensure data directory exists
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("creating data directory: %w", err)
-	}
-	slog.Info("data directory", "path", cfg.DataDir)
-
-	// Open SQLite database
-	bunDB, err := dbstore.OpenSQLiteWithOptions(cfg.DatabasePath(), dbstore.SQLiteOptions{
-		CacheSizeKB: cfg.Performance.SQLiteCacheMB * 1024,
-		MmapSize:    int64(cfg.Performance.SQLiteMmapMB) << 20,
-	})
+	bunDB, err := openAppDB(ctx, cfg, owner)
 	if err != nil {
-		return nil, nil, fmt.Errorf("opening database: %w", err)
+		return nil, nil, err
 	}
-
-	// Run migrations
-	if err := dbstore.RunSQLiteMigrations(bunDB); err != nil {
-		bunDB.Close()
-		return nil, nil, fmt.Errorf("running migrations: %w", err)
-	}
-
-	// Verify database is responsive before proceeding
-	if err := bunDB.DB.PingContext(ctx); err != nil {
-		bunDB.Close()
-		return nil, nil, fmt.Errorf("database health check failed: %w", err)
-	}
-	slog.Info("database ready")
 
 	// The live hour's parsed WAL is cached too, so repeated queries in the same
 	// hour don't re-read it. It is dropped when the hour seals; this caps how
@@ -212,15 +192,73 @@ func initApp(ctx context.Context, owner bool) (*server.Deps, *engine.Store, erro
 
 	// Initialize registry and reconnect previously-configured connectors
 	registry := connector.NewRegistry()
-	reconnectConnectors(ctx, stores.DSStore, stores.LogStore, registry, cfg, stores.SettingsStore)
+	reconnectConnectors(ctx, stores.DSStore, stores.LogStore, registry, cfg, stores.SettingsStore, owner)
 
 	return &server.Deps{
-		DB:        bunDB.DB, // underlying *sql.DB for backward compat
+		DB:        bunDB.DB, // raw *sql.DB for queries outside the stores
 		Cfg:       cfg,
 		Stores:    stores,
 		Registry:  registry,
 		StartedAt: time.Now(),
 	}, logEngine, nil
+}
+
+// openAppDB opens the SQLite database: read-write and migrated for the owner,
+// read-only and as found for a reader.
+func openAppDB(ctx context.Context, cfg *config.Config, owner bool) (*bun.DB, error) {
+	sqliteOpts := dbstore.SQLiteOptions{
+		CacheSizeKB: cfg.Performance.SQLiteCacheMB * 1024,
+		MmapSize:    int64(cfg.Performance.SQLiteMmapMB) << 20,
+	}
+	if !owner {
+		return openReaderDB(cfg, sqliteOpts)
+	}
+
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("creating data directory: %w", err)
+	}
+	slog.Info("data directory", "path", cfg.DataDir)
+
+	bunDB, err := dbstore.OpenSQLiteWithOptions(cfg.DatabasePath(), sqliteOpts)
+	if err != nil {
+		return nil, fmt.Errorf("opening database: %w", err)
+	}
+	if err := dbstore.RunSQLiteMigrations(bunDB); err != nil {
+		bunDB.Close()
+		return nil, fmt.Errorf("running migrations: %w", err)
+	}
+	// Verify database is responsive before proceeding
+	if err := bunDB.DB.PingContext(ctx); err != nil {
+		bunDB.Close()
+		return nil, fmt.Errorf("database health check failed: %w", err)
+	}
+	slog.Info("database ready")
+	return bunDB, nil
+}
+
+// openReaderDB opens the owner's database read-only. Migrations are the
+// owner's job; a schema that differs from this build's is reported, since
+// tools that touch the difference will fail.
+func openReaderDB(cfg *config.Config, opts dbstore.SQLiteOptions) (*bun.DB, error) {
+	slog.Info("data directory (read-only)", "path", cfg.DataDir)
+	bunDB, err := dbstore.OpenSQLiteReadOnly(cfg.DatabasePath(), opts)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("no OpenTrace database at %s: local `opentrace mcp` reads the data directory of `opentrace serve` without changing it, so start the server once first, or set OPENTRACE_URL to use a remote one", cfg.DatabasePath())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("opening database read-only: %w", err)
+	}
+	current, latest, err := dbstore.SQLiteSchemaVersion(bunDB)
+	if err != nil {
+		bunDB.Close()
+		return nil, fmt.Errorf("reading database schema: %w", err)
+	}
+	if current != latest {
+		slog.Warn("database schema differs from this build; restart `opentrace serve` with the same version to migrate it",
+			"schema_version", current, "expected", latest)
+	}
+	slog.Info("database ready (read-only)")
+	return bunDB, nil
 }
 
 // applyPerformanceConfig applies the process-wide runtime limits of a resource
@@ -332,6 +370,7 @@ func runMCP() error {
 		DB:           deps.DB,
 		Stores:       deps.Stores,
 		WatchMetrics: watchMetrics,
+		ReadOnlyData: true,
 	})
 }
 
@@ -540,7 +579,7 @@ func run() error {
 		Addr:         deps.Cfg.ListenAddr,
 		Handler:      srv.Handler,
 		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 60 * time.Second, // higher for SSE endpoints
+		WriteTimeout: 60 * time.Second, // streaming handlers clear it per request
 		IdleTimeout:  120 * time.Second,
 	}
 
@@ -621,10 +660,6 @@ func run() error {
 func startJobQueue(ctx context.Context, deps *server.Deps, jobQueue *jobs.Queue, autoWatcher *watcher.AutoWatcher, senders []messageSender) (*jobs.Worker, *jobs.Scheduler) {
 	jobWorker := jobs.NewWorker(jobQueue)
 	jobScheduler := jobs.NewScheduler(jobQueue)
-
-	for _, jobType := range retiredJobTypes {
-		jobWorker.Register(jobType, func(context.Context, json.RawMessage) error { return nil })
-	}
 
 	// Post-deploy check-ins. Always registered: the enqueue side is what
 	// decides whether any exist, and an unregistered type would strand them.
@@ -741,7 +776,7 @@ func gracefulShutdown(p shutdownParams) {
 	}
 	if p.APIServer != nil {
 		if err := p.APIServer.Shutdown(shutdownCtx); err != nil {
-			slog.Error("SSE shutdown error", "error", err)
+			slog.Error("API server shutdown error", "error", err)
 		}
 	}
 
@@ -987,7 +1022,10 @@ func runRestore() error {
 }
 
 // reconnectConnectors re-registers connectors that were previously connected.
-func reconnectConnectors(ctx context.Context, dsStore store.DataSourceStore, logStore store.LogStore, registry *connector.Registry, cfg *config.Config, ss store.SettingsStore) {
+//
+// owner is false for a read-only process, which reconnects but leaves the
+// recorded connector status to the server that owns it.
+func reconnectConnectors(ctx context.Context, dsStore store.DataSourceStore, logStore store.LogStore, registry *connector.Registry, cfg *config.Config, ss store.SettingsStore, owner bool) {
 	dataSources, err := dsStore.List(ctx, store.ListDataSourceParams{})
 	if err != nil {
 		slog.Warn("failed to list connectors for reconnect", "error", err)
@@ -1004,9 +1042,11 @@ func reconnectConnectors(ctx context.Context, dsStore store.DataSourceStore, log
 			slog.Warn("failed to recreate connector", "connector", ds.Name, "type", string(ds.Type), "error", err)
 			status := store.StatusError
 			msg := fmt.Sprintf("failed to reconnect on startup: %v", err)
-			dsStore.Update(ctx, ds.ID, store.UpdateDataSourceParams{
-				Status: &status, StatusMessage: &msg,
-			})
+			if owner {
+				dsStore.Update(ctx, ds.ID, store.UpdateDataSourceParams{
+					Status: &status, StatusMessage: &msg,
+				})
+			}
 			continue
 		}
 
@@ -1015,9 +1055,11 @@ func reconnectConnectors(ctx context.Context, dsStore store.DataSourceStore, log
 			slog.Warn("connector failed reconnect test", "connector", ds.Name, "type", string(ds.Type), "error", err)
 			status := store.StatusError
 			msg := fmt.Sprintf("failed to reconnect on startup: %v", err)
-			dsStore.Update(ctx, ds.ID, store.UpdateDataSourceParams{
-				Status: &status, StatusMessage: &msg,
-			})
+			if owner {
+				dsStore.Update(ctx, ds.ID, store.UpdateDataSourceParams{
+					Status: &status, StatusMessage: &msg,
+				})
+			}
 			continue
 		}
 

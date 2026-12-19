@@ -140,9 +140,9 @@ func HandleWatchStatus(ctx context.Context, d WatchesDeps, args map[string]any) 
 func HandleWatchCreate(ctx context.Context, d WatchesDeps, args map[string]any) (*CallToolResult, error) {
 	params := store.CreateWatchParams{}
 
-	// The agent passes conditions as a JSON condition tree.
-	// If the agent passes the old flat metric/operator/threshold fields instead,
-	// convert them into a threshold condition internally.
+	// The agent passes conditions as a JSON condition tree, or the documented
+	// simple form (metric/operator/threshold), which becomes one threshold
+	// condition.
 	if conditions, ok := args["conditions"]; ok && conditions != nil {
 		raw, err := json.Marshal(conditions)
 		if err != nil {
@@ -150,7 +150,6 @@ func HandleWatchCreate(ctx context.Context, d WatchesDeps, args map[string]any) 
 		}
 		params.ConditionsJSON = raw
 	} else if metric := ArgString(args, "metric"); metric != "" {
-		// Legacy flat field compatibility: convert to a threshold condition.
 		cond := map[string]any{
 			"type":   "threshold",
 			"metric": metric,
@@ -171,10 +170,8 @@ func HandleWatchCreate(ctx context.Context, d WatchesDeps, args map[string]any) 
 		return NewToolResultError("conditions is required (pass a condition tree or metric/operator/threshold)"), nil
 	}
 
-	// Watches require a concrete env — no legacy-wildcard fallback, no "*"
-	// acceptance (decision #6 in docs/multi-env-support.md). Users of legacy
-	// ["*"] tokens must specify environment=... explicitly when creating
-	// a watch.
+	// Watches require a concrete env — no "*" acceptance (decision #6 in
+	// docs/multi-env-support.md).
 	envArg, err := ResolveEnvStrict(ctx, args)
 	if err != nil {
 		return NewToolResultError(err.Error()), nil

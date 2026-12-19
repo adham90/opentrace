@@ -3,6 +3,9 @@ package mcp
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -56,6 +59,11 @@ type Deps struct {
 	// Nil when the agent is not configured.
 	OnCallStatus func() (lastSuccess time.Time, lastError string, runsToday int)
 
+	// ReadOnlyData marks a server whose data directory is open read-only (a
+	// local stdio server beside the process that owns it): writes are refused
+	// and no activity is logged.
+	ReadOnlyData bool
+
 	// Runtime services — created during Serve()/NewConfiguredServer(), not by callers.
 	// Exported so tests can inject them directly.
 	ActivityLogger *ActivityLogger
@@ -64,8 +72,8 @@ type Deps struct {
 // NewConfiguredServer creates an MCPServer and registers tools based on the
 // access level. When isAdmin is true, both read-only and write tools are
 // registered; otherwise only read-only tools are registered.
-// This is used by both the stdio transport (Serve) and the SSE transport
-// (web server).
+// This is used by both the stdio transport (Serve) and the Streamable HTTP
+// transport (web server).
 func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions) *mcp.Server {
 	name := deps.ServerName
 	if name == "" {
@@ -78,7 +86,7 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 	// created here can only be shut down by its own lifecycle ctx, which
 	// closeOnDone wires up. Callers that need deterministic shutdown (Serve)
 	// construct the logger themselves and pass it in.
-	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil {
+	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil && !deps.ReadOnlyData {
 		alCtx := deps.Ctx
 		if alCtx == nil {
 			alCtx = context.Background()
@@ -100,7 +108,7 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 		Resources: &mcp.ResourceCapabilities{ListChanged: false, Subscribe: false},
 	}
 	// Send periodic JSON-RPC pings on every session. Two reasons:
-	//   1. Keeps the underlying TCP/SSE stream warm so intermediaries
+	//   1. Keeps the underlying TCP stream warm so intermediaries
 	//      (Caddy, NAT, Cloudflare, claude-code's own idle timers) don't
 	//      treat a quiet session as dead and cut it.
 	//   2. Detects and closes truly dead sessions (the SDK tears down when
@@ -122,12 +130,18 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 	gatewayTool := gw.Tool()
 	gatewayHandler := gw.Handler()
 
+	readHandler := gw.ReadHandler()
+	if deps.ReadOnlyData {
+		gatewayHandler = refuseDataWrites(gatewayHandler)
+		readHandler = refuseDataWrites(readHandler)
+	}
+
 	// Wrap the gateway handler with metrics (tool name = "opentrace").
 	gatewayHandler = wrapWithMetrics("opentrace", gatewayHandler)
 	s.AddTool(gatewayTool, gatewayHandler)
 
 	// The read-only twin, which clients can auto-approve.
-	s.AddTool(gw.ReadTool(), wrapWithMetrics(ReadToolName, gw.ReadHandler()))
+	s.AddTool(gw.ReadTool(), wrapWithMetrics(ReadToolName, readHandler))
 
 	// Register MCP resources
 	addResources(s, deps)
@@ -142,41 +156,19 @@ func NewConfiguredServer(deps Deps, isAdmin bool, serverOpts *mcp.ServerOptions)
 // given connector registry plus watcher/alert management tools.
 // It blocks until the connection is closed.
 //
-// When UserStore and MCPToken are provided, the token is validated against the
-// user database. Invalid/disabled tokens result in zero tools being registered
-// (the server stays alive but is useless). Members get read-only tools; admins
-// get all tools. When no UserStore is provided (backward compat), all tools
-// are registered.
+// The MCP token picks the user: members get read-only tools, admins get all
+// tools. Access fails closed: without a user store, without a token, or with
+// an invalid or disabled token, the server starts with zero tools (it
+// stays alive but is useless) and logs why to stderr.
 //
 // The authenticated user's EnvScope is attached to the run context so tool
 // handlers can honour multi-env authorization via ScopeFromContext. Stdio
 // serves a single user for the life of the process, so the scope is fixed
-// at startup — unlike the SSE path, there is no per-request middleware.
+// at startup — unlike the HTTP path, there is no per-request middleware.
 func Serve(deps Deps) error {
-	// Determine access level.
-	isAdmin := true // default: full access (backward compat)
-	hasAccess := true
-	var user *store.User
-
-	if deps.UserStore != nil && deps.MCPToken != "" {
-		parentCtx := deps.Ctx
-		if parentCtx == nil {
-			parentCtx = context.Background()
-		}
-		ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
-		u, err := deps.UserStore.GetByMCPToken(ctx, deps.MCPToken)
-		cancel()
-		if err != nil || u == nil {
-			// Invalid token — serve with zero tools.
-			hasAccess = false
-		} else {
-			user = u
-			isAdmin = u.Role == store.RoleAdmin
-		}
-	}
-
-	if !hasAccess {
-		// Start server with zero tools — stays alive but useless.
+	user, err := stdioUser(deps)
+	if err != nil {
+		slog.Warn("mcp: serving no tools", "error", err)
 		name := deps.ServerName
 		if name == "" {
 			name = "opentrace"
@@ -195,7 +187,7 @@ func Serve(deps Deps) error {
 	// Create the activity logger here rather than letting NewConfiguredServer
 	// do it: it takes deps by value, so a logger it creates would be invisible
 	// to this function and could never be drained on exit.
-	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil {
+	if deps.ActivityLogger == nil && deps.MCPActivityStore != nil && !deps.ReadOnlyData {
 		alCtx := deps.Ctx
 		if alCtx == nil {
 			alCtx = context.Background()
@@ -203,18 +195,13 @@ func Serve(deps Deps) error {
 		deps.ActivityLogger = NewActivityLogger(alCtx, deps.MCPActivityStore, activityLogBuffer, activityLogWorkers)
 	}
 
-	s := NewConfiguredServer(deps, isAdmin, nil)
+	s := NewConfiguredServer(deps, user.Role == store.RoleAdmin, nil)
 
-	// Build the run context with the user's env scope attached so tool
-	// handlers can resolve authorization via ScopeFromContext. When no
-	// user was loaded (e.g. missing UserStore — backward compat path),
-	// the scope is empty and handlers fall back to their own defaults.
-	runCtx := context.Background()
-	if user != nil {
-		runCtx = envscope.With(runCtx, envscope.FromUser(user))
-	}
+	// Attach the user's env scope so tool handlers can resolve
+	// authorization via ScopeFromContext.
+	runCtx := envscope.With(context.Background(), envscope.FromUser(user))
 
-	err := s.Run(runCtx, &mcp.StdioTransport{})
+	err = s.Run(runCtx, &mcp.StdioTransport{})
 
 	// Clean up on exit.
 	if deps.ActivityLogger != nil {
@@ -222,4 +209,33 @@ func Serve(deps Deps) error {
 	}
 
 	return err
+}
+
+// errStdioAccess is the reason stdioUser refuses a caller.
+var errStdioAccess = errors.New("mcp: access denied")
+
+// stdioTokenLookupTimeout bounds the MCP token lookup at startup.
+const stdioTokenLookupTimeout = 10 * time.Second
+
+// stdioUser authenticates the stdio caller by OPENTRACE_MCP_TOKEN. It fails
+// closed: a missing user store and a missing, unknown or disabled token are
+// all refused.
+func stdioUser(deps Deps) (*store.User, error) {
+	if deps.UserStore == nil {
+		return nil, fmt.Errorf("%w: no user store configured", errStdioAccess)
+	}
+	if deps.MCPToken == "" {
+		return nil, fmt.Errorf("%w: OPENTRACE_MCP_TOKEN is not set", errStdioAccess)
+	}
+	parentCtx := deps.Ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, stdioTokenLookupTimeout)
+	defer cancel()
+	u, err := deps.UserStore.GetByMCPToken(ctx, deps.MCPToken)
+	if err != nil || u == nil {
+		return nil, fmt.Errorf("%w: invalid or disabled MCP token", errStdioAccess)
+	}
+	return u, nil
 }

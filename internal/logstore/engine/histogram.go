@@ -76,7 +76,10 @@ func (s *Store) HistogramFiltered(start, end time.Time, interval time.Duration, 
 	// Build minute-level counts from meta.json (UTC-keyed), or by scanning when
 	// a filter is set (meta has no per-service/level breakdown).
 	minuteCounts := make(map[string]HBucket)
-	segs, walPaths := s.queryView(start, end)
+	segs, walPaths, err := s.queryView(start, end)
+	if err != nil {
+		return nil, err
+	}
 	for _, seg := range segs {
 		if filter.isZero() {
 			for key, bucket := range seg.Meta.Histogram {

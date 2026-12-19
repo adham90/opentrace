@@ -29,15 +29,31 @@ import (
 // row-selective path exists to avoid. The list bounds what is retained:
 // scratchFreeSlots buffers of at most maxPooledScratch bytes each, and larger
 // buffers (an hour of large bodies) are simply dropped after use.
+//
+// Block-granular chunks decode many small blocks (a column block of a few
+// thousand rows is tens to hundreds of KB) from several scans at once, so
+// buffers up to smallScratch get a second, larger list of their own: with
+// only the big list, concurrent block reads kept missing it and allocated a
+// fresh buffer per block. Its bound is smallScratchSlots × smallScratch.
 const (
-	maxPooledScratch = 4 << 20
-	scratchFreeSlots = 8
+	maxPooledScratch  = 4 << 20
+	scratchFreeSlots  = 8
+	smallScratch      = 512 << 10
+	smallScratchSlots = 32
 )
 
-var scratchFree = make(chan *[]byte, scratchFreeSlots)
+var (
+	scratchFree      = make(chan *[]byte, scratchFreeSlots)
+	smallScratchFree = make(chan *[]byte, smallScratchSlots)
+)
 
 // GetScratch returns a reusable byte buffer. Release it with PutScratch.
 func GetScratch() *[]byte {
+	select {
+	case b := <-smallScratchFree:
+		return b
+	default:
+	}
 	select {
 	case b := <-scratchFree:
 		return b
@@ -52,8 +68,12 @@ func PutScratch(b *[]byte) {
 		return
 	}
 	*b = (*b)[:0]
+	free := scratchFree
+	if cap(*b) <= smallScratch {
+		free = smallScratchFree
+	}
 	select {
-	case scratchFree <- b:
+	case free <- b:
 	default:
 	}
 }
@@ -70,6 +90,10 @@ func decompressScratch(src []byte, maxDecoded int, scratch *[]byte) ([]byte, err
 	var h zstd.Header
 	if err := h.Decode(src); err == nil && h.HasFCS && h.FrameContentSize > uint64(maxDecoded) {
 		return nil, fmt.Errorf("zstd: declared decoded size %d exceeds ceiling %d", h.FrameContentSize, maxDecoded)
+	}
+	if h.HasFCS && uint64(cap(*scratch)) < h.FrameContentSize {
+		// Size the buffer once instead of letting the decoder grow it.
+		*scratch = make([]byte, 0, h.FrameContentSize)
 	}
 	out, err := boundedDecoder(maxDecoded).DecodeAll(src, (*scratch)[:0])
 	if err != nil {
